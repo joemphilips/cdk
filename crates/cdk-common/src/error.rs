@@ -500,10 +500,10 @@ pub enum Error {
     #[cfg(feature = "conditional-tokens")]
     #[error("Oracle announcement verification failed")]
     OracleAnnouncementVerificationFailed,
-    /// Conditional keyset requires oracle witness (13014)
+    /// No attestation recorded for this condition (13014)
     #[cfg(feature = "conditional-tokens")]
-    #[error("Conditional keyset requires oracle witness")]
-    ConditionalKeysetRequiresWitness,
+    #[error("No attestation recorded for this condition")]
+    AttestationNotRecorded,
     /// Oracle has not attested to this outcome collection (13015)
     #[cfg(feature = "conditional-tokens")]
     #[error("Oracle has not attested to this outcome collection")]
@@ -593,6 +593,10 @@ pub enum Error {
     #[cfg(feature = "conditional-tokens")]
     #[error("Conflicting valid oracle attestations")]
     ConflictingOracleAttestations,
+    /// Condition does not accept an attestation (13050)
+    #[cfg(feature = "conditional-tokens")]
+    #[error("Condition does not accept an attestation")]
+    ConditionNotAcceptingAttestation,
     /// Invalid numeric range (13030)
     #[cfg(feature = "conditional-tokens")]
     #[error("Invalid numeric range")]
@@ -942,7 +946,7 @@ impl Error {
             #[cfg(feature = "conditional-tokens")]
             Self::InvalidOracleSignature
             | Self::OracleAnnouncementVerificationFailed
-            | Self::ConditionalKeysetRequiresWitness
+            | Self::AttestationNotRecorded
             | Self::OracleNotAttestedOutcome
             | Self::InputsMustUseSameConditionalKeyset
             | Self::OutputsMustUseRegularKeyset
@@ -952,6 +956,7 @@ impl Error {
             | Self::ConvertNotPermitted
             | Self::FullSetOrSingleElementPartition
             | Self::ConflictingOracleAttestations
+            | Self::ConditionNotAcceptingAttestation
             | Self::OracleThresholdNotMet
             | Self::ConditionAlreadyExists
             | Self::OverlappingOutcomeCollections
@@ -1293,8 +1298,8 @@ impl From<Error> for ErrorResponse {
                 detail: err.to_string(),
             },
             #[cfg(feature = "conditional-tokens")]
-            Error::ConditionalKeysetRequiresWitness => ErrorResponse {
-                code: ErrorCode::ConditionalKeysetRequiresWitness,
+            Error::AttestationNotRecorded => ErrorResponse {
+                code: ErrorCode::AttestationNotRecorded,
                 detail: err.to_string(),
             },
             #[cfg(feature = "conditional-tokens")]
@@ -1405,6 +1410,11 @@ impl From<Error> for ErrorResponse {
             #[cfg(feature = "conditional-tokens")]
             Error::ConflictingOracleAttestations => ErrorResponse {
                 code: ErrorCode::ConflictingOracleAttestations,
+                detail: err.to_string(),
+            },
+            #[cfg(feature = "conditional-tokens")]
+            Error::ConditionNotAcceptingAttestation => ErrorResponse {
+                code: ErrorCode::ConditionNotAcceptingAttestation,
                 detail: err.to_string(),
             },
             #[cfg(feature = "conditional-tokens")]
@@ -1716,9 +1726,9 @@ pub enum ErrorCode {
     /// Oracle announcement verification failed (13011)
     #[cfg(feature = "conditional-tokens")]
     OracleAnnouncementVerificationFailed,
-    /// Conditional keyset requires oracle witness (13014)
+    /// No attestation recorded for this condition (13014)
     #[cfg(feature = "conditional-tokens")]
-    ConditionalKeysetRequiresWitness,
+    AttestationNotRecorded,
     /// Oracle has not attested to this outcome collection (13015)
     #[cfg(feature = "conditional-tokens")]
     OracleNotAttestedOutcome,
@@ -1752,6 +1762,9 @@ pub enum ErrorCode {
     /// Conflicting valid oracle attestations (13049)
     #[cfg(feature = "conditional-tokens")]
     ConflictingOracleAttestations,
+    /// Condition does not accept an attestation (13050)
+    #[cfg(feature = "conditional-tokens")]
+    ConditionNotAcceptingAttestation,
     /// Invalid numeric range (13030)
     #[cfg(feature = "conditional-tokens")]
     InvalidNumericRange,
@@ -1880,7 +1893,7 @@ impl ErrorCode {
             #[cfg(feature = "conditional-tokens")]
             13011 => Self::OracleAnnouncementVerificationFailed,
             #[cfg(feature = "conditional-tokens")]
-            13014 => Self::ConditionalKeysetRequiresWitness,
+            13014 => Self::AttestationNotRecorded,
             #[cfg(feature = "conditional-tokens")]
             13015 => Self::OracleNotAttestedOutcome,
             #[cfg(feature = "conditional-tokens")]
@@ -1897,6 +1910,8 @@ impl ErrorCode {
             13028 => Self::ConditionAlreadyExists,
             #[cfg(feature = "conditional-tokens")]
             13049 => Self::ConflictingOracleAttestations,
+            #[cfg(feature = "conditional-tokens")]
+            13050 => Self::ConditionNotAcceptingAttestation,
             #[cfg(feature = "conditional-tokens")]
             13030 => Self::InvalidNumericRange,
             #[cfg(feature = "conditional-tokens")]
@@ -1991,7 +2006,7 @@ impl ErrorCode {
             #[cfg(feature = "conditional-tokens")]
             Self::OracleAnnouncementVerificationFailed => 13011,
             #[cfg(feature = "conditional-tokens")]
-            Self::ConditionalKeysetRequiresWitness => 13014,
+            Self::AttestationNotRecorded => 13014,
             #[cfg(feature = "conditional-tokens")]
             Self::OracleNotAttestedOutcome => 13015,
             #[cfg(feature = "conditional-tokens")]
@@ -2008,6 +2023,8 @@ impl ErrorCode {
             Self::ConditionAlreadyExists => 13028,
             #[cfg(feature = "conditional-tokens")]
             Self::ConflictingOracleAttestations => 13049,
+            #[cfg(feature = "conditional-tokens")]
+            Self::ConditionNotAcceptingAttestation => 13050,
             #[cfg(feature = "conditional-tokens")]
             Self::InvalidNumericRange => 13030,
             #[cfg(feature = "conditional-tokens")]
@@ -2112,9 +2129,7 @@ impl From<cashu::nuts::nut_ctf::Error> for Error {
             cashu::nuts::nut_ctf::Error::OracleAnnouncementVerificationFailed(_) => {
                 Self::OracleAnnouncementVerificationFailed
             }
-            cashu::nuts::nut_ctf::Error::ConditionalKeysetRequiresWitness => {
-                Self::ConditionalKeysetRequiresWitness
-            }
+            cashu::nuts::nut_ctf::Error::AttestationNotRecorded => Self::AttestationNotRecorded,
             cashu::nuts::nut_ctf::Error::OracleNotAttestedOutcome => Self::OracleNotAttestedOutcome,
             cashu::nuts::nut_ctf::Error::InputsMustUseSameConditionalKeyset => {
                 Self::InputsMustUseSameConditionalKeyset

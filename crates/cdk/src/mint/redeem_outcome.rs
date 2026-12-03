@@ -1,17 +1,17 @@
-//! NUT-CTF Redeem outcome processing
+//! NUT-CTF attestation submission and outcome redemption
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cdk_common::mint::StoredCondition;
 use cdk_common::nuts::nut_ctf::dlc;
 use cdk_common::nuts::nut_ctf::{
     compute_numeric_payout, from_hex, normalize_outcome, parse_outcome_collection, to_hex,
-    OracleWitness, RedeemOutcomeRequest, RedeemOutcomeResponse,
+    ConditionInfo, OracleWitness, RedeemOutcomeRequest, RedeemOutcomeResponse,
 };
-use cdk_common::nuts::Witness;
 use tracing::instrument;
 
-use super::conditions::STATUS_ATTESTED;
+use super::conditions::STATUS_PENDING;
 use super::Mint;
 use crate::Error;
 
@@ -30,14 +30,31 @@ fn parse_announcements_with_index(
     Ok((hex_strings, pubkey_index))
 }
 
+fn is_lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Validate all supplied signatures against the registered oracle announcements.
-fn verify_threshold(
-    condition: &cdk_common::mint::StoredCondition,
-    witness: &OracleWitness,
-) -> Result<String, Error> {
+fn verify_threshold(condition: &StoredCondition, witness: &OracleWitness) -> Result<String, Error> {
     let numeric = condition.condition_type == "numeric";
-    witness.validate_shape(numeric)?;
     let (announcements, index) = parse_announcements_with_index(&condition.announcements_json)?;
+    // Bound the work before any signature check. Only a new submission must be
+    // lowercase: a stored record keeps the hex form that an earlier mint accepted.
+    let lowercase = witness.oracle_sigs.iter().all(|entry| {
+        is_lowercase_hex(&entry.oracle_pubkey)
+            && entry.oracle_sig.as_deref().is_none_or(is_lowercase_hex)
+            && entry
+                .digit_sigs
+                .iter()
+                .flatten()
+                .all(|sig| is_lowercase_hex(sig))
+    });
+    if witness.oracle_sigs.len() > announcements.len() || !lowercase {
+        return Err(Error::InvalidOracleSignature);
+    }
+    witness.validate_shape(numeric)?;
     let mut result: Option<String> = None;
     for entry in &witness.oracle_sigs {
         let key = from_hex(&entry.oracle_pubkey)?;
@@ -82,7 +99,7 @@ fn verify_threshold(
                 .iter()
                 .any(|value| normalize_outcome(value) == normalized)
             {
-                return Err(Error::OracleNotAttestedOutcome);
+                return Err(Error::InvalidOracleSignature);
             }
             let signature = from_hex(
                 entry
@@ -102,50 +119,15 @@ fn verify_threshold(
     if witness.oracle_sigs.len() < condition.threshold as usize {
         return Err(Error::OracleThresholdNotMet);
     }
-    result.ok_or(Error::ConditionalKeysetRequiresWitness)
+    result.ok_or(Error::OracleThresholdNotMet)
 }
 
-/// Verify every supplied proof witness, including evidence sent after resolution.
-fn attestation_for_inputs(
-    condition: &cdk_common::mint::StoredCondition,
-    inputs: &cdk_common::Proofs,
-) -> Result<(String, Option<OracleWitness>), Error> {
-    let mut accepted: Option<(String, OracleWitness)> = None;
-    for proof in inputs {
-        if condition.attestation_status != STATUS_ATTESTED
-            && !matches!(proof.witness, Some(Witness::OracleWitness(_)))
-        {
-            return Err(Error::ConditionalKeysetRequiresWitness);
-        }
-        if let Some(Witness::OracleWitness(witness)) = &proof.witness {
-            let value = verify_threshold(condition, witness)?;
-            if accepted
-                .as_ref()
-                .is_some_and(|(previous, _)| previous != &value)
-                || condition
-                    .winning_outcome
-                    .as_ref()
-                    .is_some_and(|recorded| recorded != &value)
-            {
-                tracing::warn!(condition_id = %condition.condition_id, "Conflicting valid oracle attestations");
-                return Err(Error::ConflictingOracleAttestations);
-            }
-            if accepted.is_none() {
-                accepted = Some((value, witness.clone()));
-            }
-        }
-    }
-    match accepted {
-        Some((value, witness)) => Ok((value, Some(witness))),
-        None if condition.attestation_status == STATUS_ATTESTED => Ok((
-            condition
-                .winning_outcome
-                .clone()
-                .ok_or(Error::OracleNotAttestedOutcome)?,
-            None,
-        )),
-        None => Err(Error::ConditionalKeysetRequiresWitness),
-    }
+/// The recorded result. Redemption parses an input witness but never reads it.
+fn recorded_result(condition: &StoredCondition) -> Result<&str, Error> {
+    condition
+        .winning_outcome
+        .as_deref()
+        .ok_or(Error::AttestationNotRecorded)
 }
 
 /// Preserve the first result and evidence under the same lock used by convert.
@@ -166,22 +148,50 @@ async fn record_attestation(
         .get_condition_for_update(condition_id)
         .await?
         .ok_or(Error::ConditionNotFound)?;
-    if condition.attestation_status == STATUS_ATTESTED {
-        if condition.winning_outcome.as_deref() != Some(winning_value) {
+    match condition.winning_outcome.as_deref() {
+        // An equal outcome keeps the first record and its evidence.
+        Some(recorded) if recorded == winning_value => {}
+        Some(_) => {
             tracing::warn!(condition_id, "Conflicting valid oracle attestations");
             return Err(Error::ConflictingOracleAttestations);
         }
-    } else if condition.attestation_status != super::conditions::STATUS_PENDING {
-        return Err(Error::OracleNotAttestedOutcome);
-    } else {
-        tx.record_condition_attestation(&condition, winning_value, now, &witness.oracle_sigs)
-            .await?;
+        None if condition.attestation_status != STATUS_PENDING => {
+            return Err(Error::ConditionNotAcceptingAttestation);
+        }
+        None => {
+            tx.record_condition_attestation(&condition, winning_value, now, &witness.oracle_sigs)
+                .await?;
+        }
     }
     tx.commit().await?;
     Ok(())
 }
 
 impl Mint {
+    /// Record oracle evidence (POST /v1/conditions/{condition_id}/attestation)
+    ///
+    /// A valid oracle signature is the only authorization. The response is the
+    /// condition info with the recorded evidence, read after the record commits.
+    #[instrument(skip_all)]
+    pub async fn process_condition_attestation(
+        &self,
+        condition_id: &str,
+        evidence: OracleWitness,
+    ) -> Result<ConditionInfo, Error> {
+        if condition_id.len() != 64 || !is_lowercase_hex(condition_id) {
+            return Err(Error::InvalidConditionId);
+        }
+        let condition = self
+            .localstore
+            .get_condition(condition_id)
+            .await?
+            .ok_or(Error::ConditionNotFound)?;
+        let value = verify_threshold(&condition, &evidence)?;
+        record_attestation(&*self.localstore, condition_id, &value, &evidence).await?;
+        self.get_condition_with_oracle_sigs(condition_id, true)
+            .await
+    }
+
     /// Process a redeem outcome request (POST /v1/redeem_outcome)
     #[instrument(skip_all)]
     pub async fn process_redeem_outcome(
@@ -240,40 +250,27 @@ impl Mint {
 
         if is_numeric {
             // --- NUT-CTF-numeric: Numeric proportional redemption ---
-            self.process_numeric_redemption(
-                &condition,
-                &condition_id,
-                &outcome_collection,
-                inputs,
-                outputs,
-            )
-            .await
+            self.process_numeric_redemption(&condition, &outcome_collection, inputs, outputs)
+                .await
         } else {
             // --- NUT-CTF: Enum winner-take-all redemption ---
-            self.process_enum_redemption(
-                &condition,
-                &condition_id,
-                &outcome_collection,
-                inputs,
-                outputs,
-            )
-            .await
+            self.process_enum_redemption(&condition, &outcome_collection, inputs, outputs)
+                .await
         }
     }
 
     /// NUT-CTF: Enum winner-take-all redemption
     async fn process_enum_redemption(
         &self,
-        condition: &cdk_common::mint::StoredCondition,
-        condition_id: &str,
+        condition: &StoredCondition,
         outcome_collection: &str,
         inputs: &cdk_common::Proofs,
         outputs: &[cdk_common::nuts::nut00::BlindedMessage],
     ) -> Result<RedeemOutcomeResponse, Error> {
-        let (attested_outcome, witness) = attestation_for_inputs(condition, inputs)?;
+        let attested_outcome = recorded_result(condition)?;
 
         let covered = parse_outcome_collection(outcome_collection);
-        if !covered.iter().any(|outcome| outcome == &attested_outcome) {
+        if !covered.iter().any(|outcome| outcome == attested_outcome) {
             return Err(Error::OracleNotAttestedOutcome);
         }
 
@@ -293,11 +290,6 @@ impl Mint {
         }
 
         let input_verification = self.verify_inputs(inputs).await?;
-
-        if let Some(witness) = witness {
-            record_attestation(&*self.localstore, condition_id, &attested_outcome, &witness)
-                .await?;
-        }
 
         let init_saga = crate::mint::swap::swap_saga::SwapSaga::new(
             self,
@@ -320,8 +312,7 @@ impl Mint {
     /// NUT-CTF-numeric: Numeric proportional redemption
     async fn process_numeric_redemption(
         &self,
-        condition: &cdk_common::mint::StoredCondition,
-        condition_id: &str,
+        condition: &StoredCondition,
         outcome_collection: &str,
         inputs: &cdk_common::Proofs,
         outputs: &[cdk_common::nuts::nut00::BlindedMessage],
@@ -338,10 +329,9 @@ impl Mint {
             .hi_bound
             .ok_or_else(|| Error::Custom("Numeric condition missing hi_bound".into()))?;
 
-        let (attested_result, witness) = attestation_for_inputs(condition, inputs)?;
-        let attested_value = attested_result
+        let attested_value = recorded_result(condition)?
             .parse::<i64>()
-            .map_err(|_| Error::OracleNotAttestedOutcome)?;
+            .map_err(|_| Error::Custom("Recorded numeric result is not an integer".to_string()))?;
 
         // Compute proportional payout
         let input_amount: u64 = inputs
@@ -373,10 +363,6 @@ impl Mint {
 
         // Verify inputs and execute via unbalanced swap saga
         let input_verification = self.verify_inputs(inputs).await?;
-
-        if let Some(witness) = witness {
-            record_attestation(&*self.localstore, condition_id, &attested_result, &witness).await?;
-        }
 
         let init_saga = crate::mint::swap::swap_saga::SwapSaga::new(
             self,

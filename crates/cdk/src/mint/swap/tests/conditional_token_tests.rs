@@ -33,8 +33,8 @@ use cdk_common::nuts::nut_ctf::test_helpers::{
     create_test_oracle, create_test_oracle_2,
 };
 use cdk_common::nuts::nut_ctf::{
-    CtfConvertRequest, NutCtfSettings, RedeemOutcomeRequest, RegisterConditionRequest,
-    RegistrationFeeSetting,
+    CtfConvertRequest, NutCtfSettings, OracleWitness, RedeemOutcomeRequest,
+    RegisterConditionRequest, RegistrationFeeSetting,
 };
 use cdk_common::nuts::{
     Conditions, Id, PaymentMethod, PreMintSecrets, ProofsMethods, SecretKey, SigFlag,
@@ -104,6 +104,13 @@ async fn create_test_mint() -> Result<Mint, Error> {
 
 async fn create_test_mint_without_registration_fees() -> Result<Mint, Error> {
     crate::test_helpers::mint::create_test_mint().await
+}
+
+/// Record the oracle result through the attestation submission route.
+async fn attest(mint: &Mint, condition_id: &str, evidence: &OracleWitness) {
+    mint.process_condition_attestation(condition_id, evidence.clone())
+        .await
+        .unwrap();
 }
 
 /// Get the regular (non-conditional) active keyset ID for SAT.
@@ -597,21 +604,17 @@ async fn test_condition_keyset_fees_charge_each_input_in_its_collateral_unit() {
             mint.get_proofs_fee(&funding).await.unwrap().total,
             Amount::from(1)
         );
-        let (_, conditional) =
+        let (condition_id, conditional) =
             register_test_condition_with_collateral(&mint, &["YES", "NO"], unit.clone()).await;
-        let mut inputs =
+        let inputs =
             convert_to_conditional(&mint, funding, conditional["YES"], Amount::from(7)).await;
         assert_eq!(inputs.len(), 3);
         assert_eq!(
             mint.get_proofs_fee(&inputs).await.unwrap().total,
             Amount::from(3)
         );
-        for proof in &mut inputs {
-            proof.witness = Some(Witness::OracleWitness(create_oracle_witness(
-                &create_test_oracle(),
-                "YES",
-            )));
-        }
+        let witness = create_oracle_witness(&create_test_oracle(), "YES");
+        attest(&mint, &condition_id, &witness).await;
         let outputs = create_premint(&mint, regular, Amount::from(4)).0;
         let redeemed = mint
             .process_redeem_outcome(RedeemOutcomeRequest { inputs, outputs })
@@ -1657,8 +1660,9 @@ async fn test_redeem_outcome_valid() {
     let conditional_proofs =
         convert_to_conditional(&mint, regular_proofs, yes_keyset_id, amount).await;
 
-    // 5. Attach oracle witness
+    // 5. Record the result. The mint ignores the witness that a stored request carries.
     let witness = create_oracle_witness(&oracle, "YES");
+    attest(&mint, &condition_response.condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -1699,8 +1703,9 @@ async fn test_redeem_outcome_wrong_collection() {
     let conditional_proofs =
         convert_to_conditional(&mint, regular_proofs, no_keyset_id, amount).await;
 
-    // Attach witness with YES attestation (but proofs are NO keyset)
+    // Record YES, but the proofs are in the NO keyset
     let witness = create_oracle_witness(&oracle, "YES");
+    attest(&mint, &condition_response.condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -1715,12 +1720,15 @@ async fn test_redeem_outcome_wrong_collection() {
         })
         .await;
 
-    assert!(result.is_err(), "should fail with wrong outcome collection");
+    assert!(
+        matches!(result, Err(Error::OracleNotAttestedOutcome)),
+        "should fail with wrong outcome collection: {result:?}"
+    );
 }
 
-/// Test that redeem without witness fails
+/// Test that redeem without a recorded result fails with 13014
 #[tokio::test]
-async fn test_redeem_outcome_no_witness() {
+async fn test_redeem_outcome_without_record() {
     let mint = create_test_mint().await.unwrap();
     let oracle = create_test_oracle();
     let (_, hex_tlv) = create_test_announcement(&oracle, &["YES", "NO"], "test-event");
@@ -1747,7 +1755,10 @@ async fn test_redeem_outcome_no_witness() {
         })
         .await;
 
-    assert!(result.is_err(), "should fail without witness");
+    assert!(
+        matches!(result, Err(Error::AttestationNotRecorded)),
+        "should fail without a recorded result: {result:?}"
+    );
 }
 
 /// Test that outputs using conditional keyset are rejected during redeem
@@ -1834,6 +1845,13 @@ async fn resolve_test_swap_condition(mint: &Mint, yes_keyset: Id) {
         .unwrap();
     let mut resolving = convert_to_conditional(mint, funding, yes_keyset, Amount::from(8)).await;
     let witness = create_oracle_witness(&create_test_oracle(), "YES");
+    let (condition_id, _, _) = mint
+        .localstore()
+        .get_condition_for_keyset(&yes_keyset)
+        .await
+        .unwrap()
+        .unwrap();
+    attest(mint, &condition_id, &witness).await;
     for proof in &mut resolving {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
     }
@@ -2356,7 +2374,7 @@ async fn test_redeem_rejects_pay_to_unlock_without_spending_it() {
         .all(Option::is_none));
 }
 
-/// Test that a second redemption uses the stored attestation and verifies supplied evidence.
+/// Test that a second redemption uses the stored attestation.
 #[tokio::test]
 async fn test_redeem_second_uses_stored_attestation() {
     let mint = create_test_mint().await.unwrap();
@@ -2386,6 +2404,7 @@ async fn test_redeem_second_uses_stored_attestation() {
     // First redemption with valid witness
     {
         let witness = create_oracle_witness(&oracle, "YES");
+        attest(&mint, &condition_response.condition_id, &witness).await;
         let mut proofs_with_witness = conditional_proofs_1;
         for proof in &mut proofs_with_witness {
             proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -2403,7 +2422,7 @@ async fn test_redeem_second_uses_stored_attestation() {
 
     // Second redemption — attestation is already stored
     {
-        // Supplied evidence must still verify against the first result.
+        // The stored record pays; the supplied witness is ignored.
         let witness = create_oracle_witness(&oracle, "YES");
         let mut proofs_with_witness = conditional_proofs_2;
         for proof in &mut proofs_with_witness {
@@ -2422,7 +2441,7 @@ async fn test_redeem_second_uses_stored_attestation() {
 }
 
 #[tokio::test]
-async fn test_d2_resolved_conflicting_witness_is_rejected() {
+async fn test_d2_resolved_redemption_ignores_conflicting_witness() {
     let mint = create_test_mint().await.unwrap();
     let oracle = create_test_oracle();
     let (_, hex_tlv) = create_test_announcement(&oracle, &["YES", "NO"], "test-event");
@@ -2450,6 +2469,7 @@ async fn test_d2_resolved_conflicting_witness_is_rejected() {
     // First redemption with valid witness
     {
         let witness = create_oracle_witness(&oracle, "YES");
+        attest(&mint, &condition_response.condition_id, &witness).await;
         let mut proofs_with_witness = conditional_proofs_1;
         for proof in &mut proofs_with_witness {
             proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -2467,7 +2487,7 @@ async fn test_d2_resolved_conflicting_witness_is_rejected() {
 
     // Second redemption — attestation is already stored
     {
-        // Supplied evidence must still verify against the first result.
+        // Redemption pays from the record and ignores a conflicting witness.
         let witness = create_oracle_witness(&oracle, "NO");
         let mut proofs_with_witness = conditional_proofs_2;
         for proof in &mut proofs_with_witness {
@@ -2482,10 +2502,7 @@ async fn test_d2_resolved_conflicting_witness_is_rejected() {
                 outputs: regular_outputs,
             })
             .await;
-        assert!(
-            result.is_err(),
-            "resolved valid conflicting evidence must refuse"
-        );
+        result.expect("the conflicting witness is ignored");
     }
 }
 
@@ -3020,12 +3037,9 @@ async fn test_overlapping_collection_redeems_for_any_member() {
         ]);
         let condition_response = mint.register_condition(request).await.unwrap();
         let ab_keyset_id = condition_response.keysets["A|B"];
-        let mut inputs = convert_to_conditional(&mint, regular_proofs, ab_keyset_id, amount).await;
-        for proof in &mut inputs {
-            proof.witness = Some(Witness::OracleWitness(create_oracle_witness(
-                &oracle, outcome,
-            )));
-        }
+        let inputs = convert_to_conditional(&mint, regular_proofs, ab_keyset_id, amount).await;
+        let witness = create_oracle_witness(&oracle, outcome);
+        attest(&mint, &condition_response.condition_id, &witness).await;
         let outputs = create_premint(&mint, get_regular_keyset_id(&mint), amount).0;
         let input_ys = inputs.ys().unwrap();
         let result = mint
@@ -3164,7 +3178,7 @@ async fn test_numeric_redemption_hi() {
     let face_amount = Amount::from(100);
     let regular_proofs = mint_test_proofs(&mint, face_amount).await.unwrap();
 
-    let (_condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+    let (condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
 
     let hi_keyset_id = *keysets.get("HI").unwrap();
 
@@ -3175,6 +3189,7 @@ async fn test_numeric_redemption_hi() {
     // Oracle attests value 50000 (midpoint) -> HI gets 50%
     let oracle = create_test_oracle();
     let witness = create_numeric_oracle_witness(&oracle, 50000, 10, false, 5);
+    attest(&mint, &condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -3207,7 +3222,7 @@ async fn test_numeric_redemption_lo() {
     let face_amount = Amount::from(100);
     let regular_proofs = mint_test_proofs(&mint, face_amount).await.unwrap();
 
-    let (_condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+    let (condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
 
     let lo_keyset_id = *keysets.get("LO").unwrap();
 
@@ -3217,6 +3232,7 @@ async fn test_numeric_redemption_lo() {
     // Oracle attests value 50000 -> LO gets 50%
     let oracle = create_test_oracle();
     let witness = create_numeric_oracle_witness(&oracle, 50000, 10, false, 5);
+    attest(&mint, &condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -3249,7 +3265,7 @@ async fn test_numeric_boundary_lo() {
     let face_amount = Amount::from(100);
     let regular_proofs = mint_test_proofs(&mint, face_amount).await.unwrap();
 
-    let (_condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+    let (condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
     let lo_keyset_id = *keysets.get("LO").unwrap();
 
     let conditional_proofs =
@@ -3258,6 +3274,7 @@ async fn test_numeric_boundary_lo() {
     // Oracle attests value 0 (at lo_bound) -> LO gets 100%
     let oracle = create_test_oracle();
     let witness = create_numeric_oracle_witness(&oracle, 0, 10, false, 5);
+    attest(&mint, &condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -3287,7 +3304,7 @@ async fn test_numeric_boundary_hi() {
     let face_amount = Amount::from(100);
     let regular_proofs = mint_test_proofs(&mint, face_amount).await.unwrap();
 
-    let (_condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+    let (condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
     let hi_keyset_id = *keysets.get("HI").unwrap();
 
     let conditional_proofs =
@@ -3299,6 +3316,7 @@ async fn test_numeric_boundary_hi() {
     // So let's test with a tight range instead
     let oracle = create_test_oracle();
     let witness = create_numeric_oracle_witness(&oracle, 99999, 10, false, 5);
+    attest(&mint, &condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -3330,7 +3348,7 @@ async fn test_numeric_redemption_overspend_rejected() {
     let face_amount = Amount::from(100);
     let regular_proofs = mint_test_proofs(&mint, face_amount).await.unwrap();
 
-    let (_condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+    let (condition_id, keysets) = register_numeric_condition(&mint, 0, 100000).await;
     let hi_keyset_id = *keysets.get("HI").unwrap();
 
     let conditional_proofs =
@@ -3339,6 +3357,7 @@ async fn test_numeric_redemption_overspend_rejected() {
     // Oracle attests 20000 -> HI gets floor(100 * 20000/100000) = 20
     let oracle = create_test_oracle();
     let witness = create_numeric_oracle_witness(&oracle, 20000, 10, false, 5);
+    attest(&mint, &condition_id, &witness).await;
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -6560,11 +6579,11 @@ async fn test_ctf_merge_incomplete_partition_rejected() {
 // Multi-oracle threshold integration test
 // ============================================================================
 
-/// Test that redeeming a 2-of-2 threshold condition requires signatures from both oracles.
+/// Test that resolving a 2-of-2 threshold condition requires signatures from both oracles.
 ///
 /// Setup: register a condition with two oracles and threshold=2.
-/// Verify that providing only one oracle sig fails (threshold not met),
-/// while providing both succeeds.
+/// Verify that submitting only one oracle sig fails (threshold not met),
+/// while submitting both records the result and redemption succeeds.
 #[tokio::test]
 async fn test_redeem_outcome_multi_oracle_threshold() {
     let mint = create_test_mint().await.unwrap();
@@ -6609,6 +6628,14 @@ async fn test_redeem_outcome_multi_oracle_threshold() {
             convert_to_conditional(&mint, regular_proofs_1, yes_keyset_id, amount).await;
 
         let witness_one = create_multi_oracle_witness(&[(&oracle1, "YES")]);
+        assert!(matches!(
+            mint.process_condition_attestation(
+                &condition_response.condition_id,
+                witness_one.clone()
+            )
+            .await,
+            Err(Error::OracleThresholdNotMet)
+        ));
 
         let mut proofs_with_witness = conditional_proofs;
         for proof in &mut proofs_with_witness {
@@ -6636,6 +6663,7 @@ async fn test_redeem_outcome_multi_oracle_threshold() {
             convert_to_conditional(&mint, regular_proofs_2, yes_keyset_id, amount).await;
 
         let witness_both = create_multi_oracle_witness(&[(&oracle1, "YES"), (&oracle2, "YES")]);
+        attest(&mint, &condition_response.condition_id, &witness_both).await;
 
         let mut proofs_with_witness = conditional_proofs;
         for proof in &mut proofs_with_witness {
@@ -6706,6 +6734,11 @@ async fn test_redeem_rejects_duplicate_oracle_sigs() {
 
     // Provide oracle1's signature twice (duplicate) — should NOT satisfy threshold=2
     let witness = create_multi_oracle_witness(&[(&oracle1, "YES"), (&oracle1, "YES")]);
+    assert!(matches!(
+        mint.process_condition_attestation(&condition_response.condition_id, witness.clone())
+            .await,
+        Err(Error::InvalidOracleSignature)
+    ));
     let mut proofs_with_witness = conditional_proofs;
     for proof in &mut proofs_with_witness {
         proof.witness = Some(Witness::OracleWitness(witness.clone()));
@@ -6723,78 +6756,6 @@ async fn test_redeem_rejects_duplicate_oracle_sigs() {
     assert!(
         result.is_err(),
         "duplicate oracle sigs from same pubkey should not satisfy threshold=2"
-    );
-}
-
-/// Regression test: a redeem call that fails (e.g. unbalanced inputs/outputs) MUST NOT
-/// persist `winning_outcome` / `attested_at` for the condition. Otherwise any party
-/// holding a valid public oracle witness could permanently lock the condition into an
-/// "attested" state without spending real conditional proofs, locking out all losing-side
-/// holders.
-#[tokio::test]
-async fn test_failed_redeem_does_not_persist_attestation() {
-    use cdk_common::nuts::nut_ctf::AttestationStatus;
-
-    let mint = create_test_mint().await.unwrap();
-    let oracle = create_test_oracle();
-    let (_, hex_tlv) = create_test_announcement(&oracle, &["YES", "NO"], "test-event");
-
-    let amount = Amount::from(10);
-    let regular_proofs = mint_test_proofs(&mint, amount).await.unwrap();
-
-    let condition_response = mint
-        .register_condition(enum_condition_request("Griefing regression", vec![hex_tlv]))
-        .await
-        .unwrap();
-    let condition_id = condition_response.condition_id.clone();
-
-    let yes_keyset_id = *condition_response.keysets.get("YES").unwrap();
-    let conditional_proofs =
-        convert_to_conditional(&mint, regular_proofs, yes_keyset_id, amount).await;
-
-    // Attach a perfectly valid oracle witness — exactly what an attacker who watches the
-    // oracle's public attestation would have access to.
-    let witness = create_oracle_witness(&oracle, "YES");
-    let mut proofs_with_witness = conditional_proofs;
-    for proof in &mut proofs_with_witness {
-        proof.witness = Some(Witness::OracleWitness(witness.clone()));
-    }
-
-    // But sum the outputs to a larger amount than the inputs cover — this fails the balance
-    // check, which (after the fix) runs BEFORE record_attestation. Pre-fix this branch
-    // wrote the attestation anyway.
-    let (oversized_outputs, _) =
-        create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(100));
-
-    let result = mint
-        .process_redeem_outcome(RedeemOutcomeRequest {
-            inputs: proofs_with_witness,
-            outputs: oversized_outputs,
-        })
-        .await;
-
-    assert!(
-        result.is_err(),
-        "unbalanced redeem must fail before any DB writes"
-    );
-
-    let info = mint.get_condition(&condition_id).await.unwrap();
-    let status = info
-        .attestation
-        .as_ref()
-        .map(|a| a.status.clone())
-        .unwrap_or(AttestationStatus::Pending);
-    assert_eq!(
-        status,
-        AttestationStatus::Pending,
-        "failed redeem must not persist attestation; condition should remain pending"
-    );
-    assert!(
-        info.attestation
-            .as_ref()
-            .and_then(|a| a.winning_outcome.as_ref())
-            .is_none(),
-        "failed redeem must not persist a winning_outcome"
     );
 }
 

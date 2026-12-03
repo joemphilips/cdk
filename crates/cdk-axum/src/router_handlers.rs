@@ -36,6 +36,11 @@ pub(crate) const MAX_CTF_CONVERT_BODY_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(feature = "conditional-tokens")]
 const MAX_CTF_MULTI_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Oracle evidence is small. The cap bounds the JSON parse for every client,
+/// also for the engine class, which has no other body cap.
+#[cfg(feature = "conditional-tokens")]
+pub(crate) const MAX_CONDITION_ATTESTATION_BODY_BYTES: usize = 16 * 1024;
+
 #[cfg(feature = "conditional-tokens")]
 const UNADVERTISED_MULTI_PARTY_LIMITS: CtfSettlementLimits = CtfSettlementLimits {
     max_request_bytes: MAX_CTF_MULTI_REQUEST_BYTES,
@@ -1249,6 +1254,28 @@ pub(crate) async fn get_condition(
     Ok(Json(response))
 }
 
+/// POST /v1/conditions/{condition_id}/attestation - Record oracle evidence
+///
+/// The route has no NUT-21 protection: a valid oracle signature is the only
+/// authorization, so that any party can relay published evidence.
+#[cfg(feature = "conditional-tokens")]
+#[instrument(skip_all)]
+pub(crate) async fn post_condition_attestation(
+    State(state): State<MintState>,
+    Path(condition_id): Path<String>,
+    Json(payload): Json<cdk::nuts::nut_ctf::OracleWitness>,
+) -> Result<Json<cdk::nuts::nut_ctf::ConditionInfo>, Response> {
+    let response = state
+        .mint
+        .process_condition_attestation(&condition_id, payload)
+        .await
+        .map_err(|err| {
+            tracing::error!("Could not record condition attestation: {}", err);
+            into_response(err)
+        })?;
+    Ok(Json(response))
+}
+
 /// GET /v1/conditional_keysets - List all conditional keysets
 #[cfg(feature = "conditional-tokens")]
 #[instrument(skip_all)]
@@ -2268,17 +2295,44 @@ mod oracle_evidence_http_tests {
             .await
             .unwrap();
         let witness = create_oracle_witness(&oracle, "YES");
-        mint.localstore()
-            .update_condition_attestation(
-                &registration.condition_id,
-                "attested",
-                Some("YES"),
-                Some(1234),
-                &witness.oracle_sigs,
-            )
+        let router = crate::create_mint_router(Arc::new(mint), Vec::new())
             .await
             .unwrap();
-        drop(mint);
+        let submit = |body: Body| {
+            Request::post(format!(
+                "/v1/conditions/{}/attestation",
+                registration.condition_id
+            ))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap()
+        };
+        let oversized = Body::from(vec![b' '; super::MAX_CONDITION_ATTESTATION_BODY_BYTES + 1]);
+        let response = router.clone().oneshot(submit(oversized)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut uppercase = serde_json::to_value(&witness).unwrap();
+        uppercase["oracle_sigs"][0]["oracle_pubkey"] =
+            serde_json::json!(witness.oracle_sigs[0].oracle_pubkey.to_uppercase());
+        let response = router
+            .clone()
+            .oneshot(submit(Body::from(uppercase.to_string())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], 13010);
+        let response = router
+            .oneshot(submit(Body::from(serde_json::to_vec(&witness).unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let submitted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            submitted["attestation"]["oracle_sigs"],
+            serde_json::to_value(&witness.oracle_sigs).unwrap()
+        );
         // Serve a new mint instance over the reopened durable provider.
         let db = Arc::new(
             cdk_sqlite::mint::MintSqliteDatabase::new(path.clone())
@@ -2316,7 +2370,10 @@ mod oracle_evidence_http_tests {
             assert_eq!(body["condition_id"], registration.condition_id);
             assert!(body.get("conditions").is_none());
             assert_eq!(body["attestation"]["winning_outcome"], "YES");
-            assert_eq!(body["attestation"]["attested_at"], 1234);
+            assert_eq!(
+                body["attestation"]["attested_at"],
+                submitted["attestation"]["attested_at"]
+            );
             if requested {
                 assert_eq!(
                     body["attestation"]["oracle_sigs"],

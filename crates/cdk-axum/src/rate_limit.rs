@@ -262,6 +262,9 @@ fn classify(method: &Method, matched_path: Option<&str>) -> RequestClass {
         Some("/v1/restore" | "/v1/checkstate" | "/v1/mint/quote/{method}/check") => {
             RequestClass::Recovery
         }
+        // Named so that a later default cannot move it: an oracle signature is
+        // its only authorization, and it writes the result that pays redemptions.
+        Some("/v1/conditions/{condition_id}/attestation") => RequestClass::ValueWrite,
         // Every other write, also an unknown route, gets the strictest class.
         _ => RequestClass::ValueWrite,
     }

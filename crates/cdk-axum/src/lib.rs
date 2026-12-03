@@ -128,6 +128,14 @@ pub async fn create_mint_router_with_custom_cache(
         .route("/redeem_outcome", post(post_redeem_outcome))
         .merge(
             Router::new()
+                .route(
+                    "/conditions/{condition_id}/attestation",
+                    post(post_condition_attestation),
+                )
+                .layer(DefaultBodyLimit::max(MAX_CONDITION_ATTESTATION_BODY_BYTES)),
+        )
+        .merge(
+            Router::new()
                 .route("/ctf/convert", post(post_ctf_convert))
                 .layer(DefaultBodyLimit::max(MAX_CTF_CONVERT_BODY_BYTES)),
         );

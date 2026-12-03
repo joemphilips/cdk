@@ -1,14 +1,42 @@
-//! Real mint regressions for durable oracle evidence and independent numeric floors.
+//! Real mint regressions for the attestation submission route, redemption from
+//! its record, and independent numeric floors.
 
 use super::*;
-use cdk_common::nuts::nut_ctf::{OracleSig, OracleWitness};
+use cdk_common::nuts::nut_ctf::{AttestationStatus, ConditionInfo, OracleWitness};
 
 struct EvidenceFixture {
     condition_id: String,
+    keysets: HashMap<String, Id>,
     yes: cdk_common::Proofs,
     no: cdk_common::Proofs,
     first: OracleWitness,
     second: OracleWitness,
+}
+
+/// A convert that splits 16 fee-backed sats into 15 YES and 15 NO.
+async fn split_request(
+    mint: &Mint,
+    condition_id: &str,
+    keysets: &HashMap<String, Id>,
+) -> (CtfConvertRequest, HashMap<String, PreMintSecrets>) {
+    let funding = mint_test_proofs(mint, Amount::from(16)).await.unwrap();
+    let mut premints = HashMap::new();
+    for collection in ["YES", "NO"] {
+        premints.insert(
+            collection.to_string(),
+            create_premint(mint, keysets[collection], Amount::from(15)).1,
+        );
+    }
+    let request = CtfConvertRequest {
+        condition_id: condition_id.to_string(),
+        parent_collection_id: None,
+        inputs: HashMap::from([("*".to_string(), funding)]),
+        outputs: premints
+            .iter()
+            .map(|(collection, premint)| (collection.clone(), premint.blinded_messages()))
+            .collect(),
+    };
+    (request, premints)
 }
 
 async fn evidence_fixture(mint: &Mint, event: &str) -> EvidenceFixture {
@@ -26,26 +54,8 @@ async fn evidence_fixture(mint: &Mint, event: &str) -> EvidenceFixture {
         .unwrap();
     // The conditional keysets retain zero fees. Convert requires a fee-backed input.
     rotate_test_regular_fee(mint, CurrencyUnit::Sat, 1).await;
-    let funding = mint_test_proofs(mint, Amount::from(16)).await.unwrap();
-    let mut premints = HashMap::new();
-    for collection in ["YES", "NO"] {
-        premints.insert(
-            collection.to_string(),
-            create_premint(mint, response.keysets[collection], Amount::from(15)).1,
-        );
-    }
-    let converted = mint
-        .process_ctf_convert(CtfConvertRequest {
-            condition_id: response.condition_id.clone(),
-            parent_collection_id: None,
-            inputs: HashMap::from([("*".to_string(), funding)]),
-            outputs: premints
-                .iter()
-                .map(|(collection, premint)| (collection.clone(), premint.blinded_messages()))
-                .collect(),
-        })
-        .await
-        .unwrap();
+    let (request, premints) = split_request(mint, &response.condition_id, &response.keysets).await;
+    let converted = mint.process_ctf_convert(request).await.unwrap();
     let mut proofs = HashMap::new();
     for (collection, premint) in premints {
         let keys = mint
@@ -67,6 +77,7 @@ async fn evidence_fixture(mint: &Mint, event: &str) -> EvidenceFixture {
     }
     EvidenceFixture {
         condition_id: response.condition_id,
+        keysets: response.keysets,
         yes: proofs.remove("YES").unwrap(),
         no: proofs.remove("NO").unwrap(),
         first: create_oracle_witness(&oracle, "YES"),
@@ -88,6 +99,22 @@ fn redemption(
     RedeemOutcomeRequest { inputs, outputs }
 }
 
+async fn submit(
+    mint: &Mint,
+    condition_id: &str,
+    evidence: &OracleWitness,
+) -> Result<ConditionInfo, Error> {
+    mint.process_condition_attestation(condition_id, evidence.clone())
+        .await
+}
+
+/// The NUT error code of a refusal.
+fn code<T: std::fmt::Debug>(result: Result<T, Error>) -> u16 {
+    ErrorResponse::from(result.expect_err("the mint must refuse"))
+        .code
+        .to_code()
+}
+
 async fn assert_pending_and_unspent(mint: &Mint, fixture: &EvidenceFixture) {
     let stored = mint
         .localstore()
@@ -99,21 +126,19 @@ async fn assert_pending_and_unspent(mint: &Mint, fixture: &EvidenceFixture) {
     assert!(stored.winning_outcome.is_none());
     assert!(stored.attested_at.is_none());
     assert!(stored.oracle_sigs.is_none());
+    let ys = [fixture.yes.ys().unwrap(), fixture.no.ys().unwrap()].concat();
     assert!(mint
         .localstore()
-        .get_proofs_states(&fixture.yes.ys().unwrap())
+        .get_proofs_states(&ys)
         .await
         .unwrap()
         .iter()
         .all(Option::is_none));
 }
 
-#[tokio::test]
-async fn test_d2_every_supplied_enum_witness_is_validated() {
-    let mint = create_test_mint().await.unwrap();
-    let fixture = evidence_fixture(&mint, "invalid-evidence").await;
+/// Evidence that every submission refuses, with its NUT error code.
+fn invalid_evidence(fixture: &EvidenceFixture) -> Vec<(u16, OracleWitness)> {
     let mut cases = Vec::new();
-    let mut witness = fixture.first.clone();
     // A valid signature using an unregistered nonce must fail.
     let mut wrong_nonce = create_test_oracle();
     wrong_nonce.nonce_secret = CoordinatorSecretKey::from_slice(&[43; 32]).unwrap();
@@ -121,125 +146,220 @@ async fn test_d2_every_supplied_enum_witness_is_validated() {
         .nonce_secret
         .x_only_public_key(&Secp256k1::new())
         .0;
-    cases.push(create_oracle_witness(&wrong_nonce, "YES"));
+    cases.push((13010, create_oracle_witness(&wrong_nonce, "YES")));
+    let mut witness = fixture.first.clone();
     witness.oracle_sigs[0].oracle_pubkey = "44".repeat(32);
-    cases.push(witness);
-    cases.push(create_oracle_witness(&create_test_oracle(), "UNKNOWN"));
+    cases.push((13010, witness));
+    // A correct signature on an outcome that is not registered.
+    cases.push((13010, create_oracle_witness(&create_test_oracle(), "MAYBE")));
     let mut witness = fixture.first.clone();
     witness.oracle_sigs.push(witness.oracle_sigs[0].clone());
-    cases.push(witness);
+    cases.push((13010, witness));
+    // Three entries for two registered oracles.
+    let mut witness = fixture.first.clone();
+    witness
+        .oracle_sigs
+        .extend(fixture.second.oracle_sigs.clone());
+    witness
+        .oracle_sigs
+        .extend(fixture.first.oracle_sigs.clone());
+    cases.push((13010, witness));
     let mut witness = fixture.first.clone();
     witness.oracle_sigs[0].digit_sigs = Some(vec!["55".repeat(64)]);
-    cases.push(witness);
+    cases.push((13010, witness));
     let mut witness = fixture.first.clone();
     witness.oracle_sigs[0].outcome = None;
-    cases.push(witness);
+    cases.push((13010, witness));
     let mut witness = fixture.first.clone();
     witness.oracle_sigs[0].oracle_sig = Some("00".repeat(64));
-    cases.push(witness);
-    for (index, witness) in cases.iter().enumerate() {
-        let before = mint.blind_sign_attempts();
-        let result = mint
-            .process_redeem_outcome(redemption(&mint, fixture.yes.clone(), Some(witness)))
-            .await;
-        assert!(result.is_err(), "invalid evidence case {index}: {result:?}");
-        assert_eq!(mint.blind_sign_attempts(), before);
-        assert_pending_and_unspent(&mint, &fixture).await;
-    }
-    let mut missing = redemption(&mint, fixture.yes.clone(), Some(&fixture.first));
-    missing.inputs.last_mut().unwrap().witness = None;
-    assert!(matches!(
-        mint.process_redeem_outcome(missing).await,
-        Err(Error::ConditionalKeysetRequiresWitness)
+    cases.push((13010, witness));
+    // Uppercase hex is refused although its bytes verify.
+    let mut witness = fixture.first.clone();
+    witness.oracle_sigs[0].oracle_pubkey = witness.oracle_sigs[0].oracle_pubkey.to_uppercase();
+    cases.push((13010, witness));
+    let mut witness = fixture.first.clone();
+    witness.oracle_sigs[0].oracle_sig = witness.oracle_sigs[0]
+        .oracle_sig
+        .as_deref()
+        .map(str::to_uppercase);
+    cases.push((13010, witness));
+    cases.push((
+        13027,
+        OracleWitness {
+            oracle_sigs: Vec::new(),
+        },
     ));
-    assert_pending_and_unspent(&mint, &fixture).await;
-    // Checking only the first proof witness would accept the invalid later proof.
-    let mut request = redemption(&mint, fixture.yes.clone(), Some(&fixture.first));
-    request.inputs.last_mut().unwrap().witness = Some(Witness::OracleWitness(cases[0].clone()));
-    assert!(mint.process_redeem_outcome(request).await.is_err());
-    assert_pending_and_unspent(&mint, &fixture).await;
-    let mut inconsistent = fixture.first.clone();
-    inconsistent
+    let mut witness = fixture.first.clone();
+    witness
         .oracle_sigs
         .extend(create_oracle_witness(&create_test_oracle_2(), "NO").oracle_sigs);
-    assert!(matches!(
-        mint.process_redeem_outcome(redemption(&mint, fixture.yes.clone(), Some(&inconsistent)))
-            .await,
-        Err(Error::ConflictingOracleAttestations)
-    ));
-    assert_pending_and_unspent(&mint, &fixture).await;
-    mint.process_redeem_outcome(redemption(&mint, fixture.yes.clone(), Some(&fixture.first)))
-        .await
-        .unwrap();
-    let original = mint
-        .localstore()
-        .get_condition(&fixture.condition_id)
-        .await
-        .unwrap()
-        .unwrap();
-    for witness in cases {
-        assert!(mint
-            .process_redeem_outcome(redemption(&mint, fixture.yes.clone(), Some(&witness)))
-            .await
-            .is_err());
-        let preserved = mint
-            .localstore()
-            .get_condition(&fixture.condition_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(preserved.oracle_sigs, original.oracle_sigs);
-        assert_eq!(preserved.attested_at, original.attested_at);
-        assert_eq!(preserved.winning_outcome, original.winning_outcome);
+    cases.push((13049, witness));
+    cases
+}
+
+async fn assert_refusals_before_record(mint: &Mint, fixture: &EvidenceFixture) {
+    // Redemption takes the result only from the record, never from a witness,
+    // and a missing record is never reported as a losing collection.
+    for (inputs, witness) in [
+        (&fixture.yes, Some(&fixture.first)),
+        (&fixture.no, Some(&fixture.first)),
+        (&fixture.no, None),
+    ] {
+        let request = redemption(mint, inputs.clone(), witness);
+        assert_eq!(code(mint.process_redeem_outcome(request).await), 13014);
     }
+    for (index, (expected, evidence)) in invalid_evidence(fixture).iter().enumerate() {
+        let result = submit(mint, &fixture.condition_id, evidence).await;
+        assert_eq!(code(result), *expected, "invalid evidence case {index}");
+    }
+    let upper = fixture.condition_id.to_uppercase();
+    let unknown = "00".repeat(32);
+    for (expected, condition_id) in [(13020, upper.as_str()), (13020, "ab"), (13021, &unknown)] {
+        assert_eq!(
+            code(submit(mint, condition_id, &fixture.first).await),
+            expected
+        );
+    }
+    assert_pending_and_unspent(mint, fixture).await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_d2_payout_failure_retains_first_evidence_and_retry_keeps_it() {
-    let mint = create_test_mint().await.unwrap();
-    let fixture = evidence_fixture(&mint, "payout-failure").await;
-    let request = redemption(&mint, fixture.yes.clone(), Some(&fixture.first));
-    // Trigger the existing signer failure after the first-result transaction.
-    set_fail_for("GENERAL");
-    let result = mint.process_redeem_outcome(request.clone()).await;
-    clear_fail_for("GENERAL");
-    assert!(
-        result.is_err(),
-        "the payout failure must execute: {result:?}"
+async fn assert_threshold_and_closed_condition(mint: &Mint, name: &str) {
+    let (oracle, other) = (create_test_oracle(), create_test_oracle_2());
+    let event = format!("threshold-{name}");
+    let (_, first) = create_test_announcement(&oracle, &["YES", "NO"], &event);
+    let (_, second) = create_test_announcement(&other, &["YES", "NO"], &event);
+    let mut request = enum_condition_request(&event, vec![first, second]);
+    request.threshold = 2;
+    let condition_id = mint.register_condition(request).await.unwrap().condition_id;
+    let single = create_oracle_witness(&oracle, "YES");
+    assert_eq!(code(submit(mint, &condition_id, &single).await), 13027);
+    let mut closed = mint
+        .localstore()
+        .get_condition(&condition_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(closed.oracle_sigs.is_none());
+    let both = create_multi_oracle_witness(&[(&oracle, "YES"), (&other, "YES")]);
+    let info = submit(mint, &condition_id, &both).await.unwrap();
+    assert_eq!(
+        info.attestation.unwrap().oracle_sigs.as_ref(),
+        Some(&both.oracle_sigs)
     );
-    let first = mint
+
+    // A condition that is not pending and has no record accepts no result.
+    closed.condition_id = "ab".repeat(32);
+    closed.attestation_status = "expired".to_string();
+    mint.localstore()
+        .add_condition(closed.clone())
+        .await
+        .unwrap();
+    assert_eq!(code(submit(mint, &closed.condition_id, &both).await), 13050);
+    let stored = mint
         .localstore()
-        .get_condition(&fixture.condition_id)
+        .get_condition(&closed.condition_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.oracle_sigs.as_ref(), Some(&fixture.first.oracle_sigs));
-    assert_eq!(first.winning_outcome.as_deref(), Some("YES"));
-    assert!(first.attested_at.is_some());
-    assert!(mint
-        .localstore()
-        .get_proofs_states(&fixture.yes.ys().unwrap())
-        .await
-        .unwrap()
-        .iter()
-        .all(|state| *state != Some(State::Spent)));
-    mint.process_redeem_outcome(redemption(&mint, fixture.yes, Some(&fixture.second)))
-        .await
-        .unwrap();
-    let retried = mint
-        .localstore()
-        .get_condition(&fixture.condition_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retried.oracle_sigs, first.oracle_sigs);
-    assert_eq!(retried.attested_at, first.attested_at);
+    assert_eq!(stored.attestation_status, "expired");
+    assert!(stored.winning_outcome.is_none() && stored.oracle_sigs.is_none());
 }
 
-async fn provider_first_resolution_races_and_roundtrip<DB>(
-    db: Arc<DB>,
-    name: &str,
-) -> (String, Vec<OracleSig>, u64)
+/// Record the result while a convert waits before its transaction.
+async fn record_during_paused_convert(mint: &Mint, fixture: &EvidenceFixture) -> ConditionInfo {
+    let (request, _) = split_request(mint, &fixture.condition_id, &fixture.keysets).await;
+    let (reached, release) = mint.arm_atomic_ctf_test_pause().await;
+    let convert_mint = mint.clone();
+    let convert = tokio::spawn(async move { convert_mint.process_ctf_convert(request).await });
+    timeout(Duration::from_secs(10), reached)
+        .await
+        .expect("the convert reaches its pause")
+        .expect("convert pause sender");
+    let (a, b) = tokio::join!(
+        submit(mint, &fixture.condition_id, &fixture.first),
+        submit(mint, &fixture.condition_id, &fixture.second)
+    );
+    release.send(()).expect("the convert waits at its pause");
+    let (a, b) = (a.unwrap(), b.unwrap());
+    // Concurrent submissions of one outcome keep the first record.
+    assert_eq!(a, b);
+    let attestation = a.attestation.clone().unwrap();
+    assert_eq!(attestation.status, AttestationStatus::Attested);
+    assert_eq!(attestation.winning_outcome.as_deref(), Some("YES"));
+    assert!(
+        attestation.oracle_sigs.as_ref() == Some(&fixture.first.oracle_sigs)
+            || attestation.oracle_sigs.as_ref() == Some(&fixture.second.oracle_sigs)
+    );
+    let converted = timeout(Duration::from_secs(10), convert)
+        .await
+        .expect("the convert finishes after release")
+        .expect("convert task");
+    assert_eq!(code(converted), 13042);
+    a
+}
+
+async fn assert_record_is_final(mint: &Mint, fixture: &EvidenceFixture, record: &ConditionInfo) {
+    let mut cases = invalid_evidence(fixture);
+    cases.push((13049, create_oracle_witness(&create_test_oracle(), "NO")));
+    for (index, (expected, evidence)) in cases.iter().enumerate() {
+        let result = submit(mint, &fixture.condition_id, evidence).await;
+        assert_eq!(code(result), *expected, "case {index} after the record");
+    }
+    // An equal outcome is a no-op that returns the first record.
+    for evidence in [&fixture.first, &fixture.second] {
+        let repeated = submit(mint, &fixture.condition_id, evidence).await;
+        assert_eq!(&repeated.unwrap(), record);
+    }
+    let stored = mint
+        .get_condition_with_oracle_sigs(&fixture.condition_id, true)
+        .await
+        .unwrap();
+    assert_eq!(&stored, record);
+}
+
+async fn assert_redemption_uses_record(mint: &Mint, fixture: &EvidenceFixture) {
+    // A stored request keeps the witness that it carried before the submission
+    // route existed. The mint parses it and redeems from the record.
+    let request = redemption(mint, vec![fixture.yes[0].clone()], Some(&fixture.first));
+    let stored = serde_json::to_string(&request).unwrap();
+    mint.process_redeem_outcome(serde_json::from_str(&stored).unwrap())
+        .await
+        .unwrap();
+    // The witness is ignored: a valid signature for another outcome changes nothing.
+    let other = create_oracle_witness(&create_test_oracle_2(), "NO");
+    let request = redemption(mint, vec![fixture.yes[1].clone()], Some(&other));
+    mint.process_redeem_outcome(request).await.unwrap();
+    let losing = redemption(mint, fixture.no.clone(), Some(&other));
+    assert_eq!(code(mint.process_redeem_outcome(losing).await), 13015);
+}
+
+async fn assert_conflicting_race_keeps_one_result(mint: &Mint, name: &str) {
+    let conflict = evidence_fixture(mint, &format!("conflict-{name}")).await;
+    let no = create_oracle_witness(&create_test_oracle_2(), "NO");
+    let (yes, no) = tokio::join!(
+        submit(mint, &conflict.condition_id, &conflict.first),
+        submit(mint, &conflict.condition_id, &no)
+    );
+    let (winner, refused) = match (yes, no) {
+        (Ok(winner), refused @ Err(_)) | (refused @ Err(_), Ok(winner)) => (winner, refused),
+        other => panic!("exactly one result wins: {other:?}"),
+    };
+    assert_eq!(code(refused), 13049);
+    let stored = mint
+        .get_condition_with_oracle_sigs(&conflict.condition_id, true)
+        .await
+        .unwrap();
+    assert_eq!(stored, winner);
+}
+
+/// The record and the unspent winning proofs, read again after a restart.
+struct Restart {
+    condition_id: String,
+    record: ConditionInfo,
+    unspent: cdk_common::Proofs,
+}
+
+async fn provider_submission_and_redemption<DB>(db: Arc<DB>, name: &str) -> Restart
 where
     DB: cdk_common::database::MintDatabase<cdk_common::database::Error>
         + MintKeysDatabase<Err = cdk_common::database::Error>
@@ -250,168 +370,82 @@ where
     let mint = build_test_mint_with_units(db, &[7; 64], &[(CurrencyUnit::Sat, 0)])
         .await
         .unwrap();
-    let fixture = evidence_fixture(&mint, &format!("same-{name}")).await;
-    let a = redemption(&mint, vec![fixture.yes[0].clone()], Some(&fixture.first));
-    let b = redemption(&mint, vec![fixture.yes[1].clone()], Some(&fixture.second));
-    let (a, b) = tokio::join!(
-        mint.process_redeem_outcome(a),
-        mint.process_redeem_outcome(b)
-    );
-    assert!(a.is_ok(), "{a:?}");
-    assert!(b.is_ok(), "{b:?}");
-    let first = mint
-        .localstore()
-        .get_condition(&fixture.condition_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        first.oracle_sigs.as_ref() == Some(&fixture.first.oracle_sigs)
-            || first.oracle_sigs.as_ref() == Some(&fixture.second.oracle_sigs)
-    );
-    mint.process_redeem_outcome(redemption(&mint, vec![fixture.yes[2].clone()], None))
-        .await
-        .unwrap();
-    let retry = mint
-        .localstore()
-        .get_condition(&fixture.condition_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retry.oracle_sigs, first.oracle_sigs);
-    assert_eq!(retry.attested_at, first.attested_at);
-    let omitted =
-        serde_json::to_value(mint.get_condition(&fixture.condition_id).await.unwrap()).unwrap();
-    assert!(omitted["attestation"].get("oracle_sigs").is_none());
-    let included = mint
-        .get_condition_with_oracle_sigs(&fixture.condition_id, true)
-        .await
-        .unwrap();
-    assert_eq!(included.attestation.unwrap().oracle_sigs, first.oracle_sigs);
-
-    // Prepare a different event before either oracle result is recorded.
-    let conflict = evidence_fixture(&mint, &format!("conflict-{name}")).await;
-    let yes = redemption(&mint, vec![conflict.yes[0].clone()], Some(&conflict.first));
-    let no_witness = create_oracle_witness(&create_test_oracle_2(), "NO");
-    let no = redemption(&mint, vec![conflict.no[0].clone()], Some(&no_witness));
-    let (yes_result, no_result) = tokio::join!(
-        mint.process_redeem_outcome(yes),
-        mint.process_redeem_outcome(no)
-    );
-    assert_ne!(
-        yes_result.is_ok(),
-        no_result.is_ok(),
-        "exactly one result wins: {yes_result:?} {no_result:?}"
-    );
-    let yes_won = yes_result.is_ok();
-    let refused = if yes_result.is_err() {
-        yes_result.unwrap_err()
-    } else {
-        no_result.unwrap_err()
-    };
-    assert!(matches!(refused, Error::ConflictingOracleAttestations));
-    let error: ErrorResponse = refused.into();
-    assert_eq!(error.code.to_code(), 13049);
-    let stored = mint
-        .localstore()
-        .get_condition(&conflict.condition_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.winning_outcome.as_deref(),
-        Some(if yes_won { "YES" } else { "NO" })
-    );
-    assert_eq!(
-        stored.oracle_sigs.as_ref(),
-        Some(if yes_won {
-            &conflict.first.oracle_sigs
-        } else {
-            &no_witness.oracle_sigs
-        })
-    );
+    let fixture = evidence_fixture(&mint, &format!("evidence-{name}")).await;
+    assert_refusals_before_record(&mint, &fixture).await;
+    assert_threshold_and_closed_condition(&mint, name).await;
+    let record = record_during_paused_convert(&mint, &fixture).await;
+    assert_record_is_final(&mint, &fixture, &record).await;
+    assert_redemption_uses_record(&mint, &fixture).await;
+    assert_conflicting_race_keeps_one_result(&mint, name).await;
     mint.stop().await.unwrap();
-    (
-        fixture.condition_id,
-        first.oracle_sigs.unwrap(),
-        first.attested_at.unwrap(),
-    )
+    Restart {
+        condition_id: fixture.condition_id,
+        record,
+        unspent: fixture.yes[2..].to_vec(),
+    }
+}
+
+async fn assert_record_survives_restart<DB>(db: Arc<DB>, restart: Restart)
+where
+    DB: cdk_common::database::MintDatabase<cdk_common::database::Error>
+        + MintKeysDatabase<Err = cdk_common::database::Error>
+        + Send
+        + Sync
+        + 'static,
+{
+    let mint = build_test_mint_with_units(db, &[7; 64], &[(CurrencyUnit::Sat, 0)])
+        .await
+        .unwrap();
+    let stored = mint
+        .get_condition_with_oracle_sigs(&restart.condition_id, true)
+        .await
+        .unwrap();
+    assert_eq!(stored, restart.record);
+    mint.process_redeem_outcome(redemption(&mint, restart.unspent, None))
+        .await
+        .unwrap();
+    mint.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_d2_sqlite_real_mint_reopen_races_and_evidence() {
-    let path = std::env::temp_dir().join(format!("cdk-d2-evidence-{}.db", uuid::Uuid::new_v4()));
-    let db = Arc::new(
-        cdk_sqlite::mint::MintSqliteDatabase::new(path.clone())
-            .await
-            .unwrap(),
-    );
-    let (condition, evidence, timestamp) =
-        provider_first_resolution_races_and_roundtrip(db, "sqlite").await;
-    let reopened = Arc::new(
-        cdk_sqlite::mint::MintSqliteDatabase::new(path.clone())
-            .await
-            .unwrap(),
-    );
-    let mint = build_test_mint_with_units(reopened, &[7; 64], &[(CurrencyUnit::Sat, 0)])
-        .await
-        .unwrap();
-    let info = mint
-        .get_condition_with_oracle_sigs(&condition, true)
-        .await
-        .unwrap();
-    let attestation = info.attestation.as_ref().unwrap();
-    assert_eq!(attestation.oracle_sigs.as_ref(), Some(&evidence));
-    assert_eq!(attestation.attested_at, Some(timestamp));
-    if let Ok(directory) = std::env::var("CDK_D2_FIXTURE_DIR") {
-        std::fs::write(
-            std::path::Path::new(&directory).join("sqlite-condition-info.json"),
-            serde_json::to_string_pretty(&info).unwrap(),
+async fn test_attestation_submission_sqlite_real_mint_and_restart() {
+    let path = std::env::temp_dir().join(format!("cdk-attestation-{}.db", uuid::Uuid::new_v4()));
+    let open = || async {
+        Arc::new(
+            cdk_sqlite::mint::MintSqliteDatabase::new(path.clone())
+                .await
+                .unwrap(),
         )
-        .unwrap();
-    }
-    mint.stop().await.unwrap();
-    drop(mint);
+    };
+    let restart = provider_submission_and_redemption(open().await, "sqlite").await;
+    assert_record_survives_restart(open().await, restart).await;
     std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the disposable PostgreSQL fixture in PG_DB_URL"]
-async fn test_d2_postgres_real_mint_reopen_races_and_evidence() {
-    let Some(url) = std::env::var("PG_DB_URL").ok() else {
-        panic!("PG_DB_URL is required for the real provider test");
-    };
-    let url = format!("{url} schema=d2_mint_{}", uuid::Uuid::new_v4().simple());
-    let db = Arc::new(
-        cdk_postgres::MintPgDatabase::new(url.as_str())
-            .await
-            .unwrap(),
-    );
-    let (condition, evidence, timestamp) =
-        provider_first_resolution_races_and_roundtrip(db, "postgres").await;
-    let reopened = Arc::new(
-        cdk_postgres::MintPgDatabase::new(url.as_str())
-            .await
-            .unwrap(),
-    );
-    let mint = build_test_mint_with_units(reopened, &[7; 64], &[(CurrencyUnit::Sat, 0)])
-        .await
-        .unwrap();
-    let info = mint
-        .get_condition_with_oracle_sigs(&condition, true)
-        .await
-        .unwrap();
-    let attestation = info.attestation.as_ref().unwrap();
-    assert_eq!(attestation.oracle_sigs.as_ref(), Some(&evidence));
-    assert_eq!(attestation.attested_at, Some(timestamp));
-    if let Ok(directory) = std::env::var("CDK_D2_FIXTURE_DIR") {
-        std::fs::write(
-            std::path::Path::new(&directory).join("postgres-condition-info.json"),
-            serde_json::to_string_pretty(&info).unwrap(),
+async fn test_attestation_submission_postgres_real_mint_and_restart() {
+    let url = std::env::var("PG_DB_URL").expect("PG_DB_URL is required for the real provider");
+    let url = format!("{url} schema=attestation_{}", uuid::Uuid::new_v4().simple());
+    let open = || async {
+        Arc::new(
+            cdk_postgres::MintPgDatabase::new(url.as_str())
+                .await
+                .unwrap(),
         )
-        .unwrap();
-    }
-    mint.stop().await.unwrap();
+    };
+    let restart = provider_submission_and_redemption(open().await, "postgres").await;
+    assert_record_survives_restart(open().await, restart).await;
+}
+
+#[tokio::test]
+async fn test_unparsable_redemption_witness_is_refused() {
+    let mint = create_test_mint().await.unwrap();
+    let fixture = evidence_fixture(&mint, "unparsable-witness").await;
+    let request = redemption(&mint, fixture.yes.clone(), Some(&fixture.first));
+    let mut body = serde_json::to_value(&request).unwrap();
+    body["inputs"][0]["witness"] = serde_json::json!(r#"{"oracle_sigs":"YES"}"#);
+    assert!(serde_json::from_value::<RedeemOutcomeRequest>(body).is_err());
 }
 
 #[tokio::test]
@@ -431,23 +465,28 @@ async fn test_d2_numeric_shape_digit_positions_and_conflict() {
     let mut cases = Vec::new();
     let mut bad = witness.clone();
     bad.oracle_sigs[0].outcome = Some("50000".to_string());
-    cases.push(bad);
+    cases.push((13010, bad));
     let mut bad = witness.clone();
     bad.oracle_sigs[0].oracle_sig = Some("00".repeat(64));
-    cases.push(bad);
+    cases.push((13010, bad));
     let mut bad = witness.clone();
     bad.oracle_sigs[0].digit_sigs.as_mut().unwrap().swap(0, 1);
-    cases.push(bad);
+    cases.push((13031, bad));
     let mut bad = witness.clone();
     bad.oracle_sigs[0].digit_sigs.as_mut().unwrap().pop();
-    cases.push(bad);
+    cases.push((13031, bad));
     let mut bad = witness.clone();
     bad.oracle_sigs.push(bad.oracle_sigs[0].clone());
-    cases.push(bad);
-    for bad in cases {
-        let mut request = redemption(&mint, inputs.clone(), Some(&bad));
-        request.outputs = create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(8)).0;
-        assert!(mint.process_redeem_outcome(request).await.is_err());
+    cases.push((13010, bad));
+    let mut bad = witness.clone();
+    bad.oracle_sigs[0].digit_sigs.as_mut().unwrap()[0].make_ascii_uppercase();
+    cases.push((13010, bad));
+    for (index, (expected, bad)) in cases.iter().enumerate() {
+        assert_eq!(
+            code(submit(&mint, &condition, bad).await),
+            *expected,
+            "case {index}"
+        );
         assert!(mint
             .localstore()
             .get_condition(&condition)
@@ -456,38 +495,18 @@ async fn test_d2_numeric_shape_digit_positions_and_conflict() {
             .unwrap()
             .oracle_sigs
             .is_none());
-        assert!(mint
-            .localstore()
-            .get_proofs_states(&inputs.ys().unwrap())
-            .await
-            .unwrap()
-            .iter()
-            .all(Option::is_none));
     }
-    // Evidence is checked before the spent-proof retry checks too.
-    let mut request = redemption(&mint, inputs.clone(), Some(&witness));
+    let original = submit(&mint, &condition, &witness).await.unwrap();
+    let mut request = redemption(&mint, inputs, None);
     request.outputs = create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(8)).0;
     mint.process_redeem_outcome(request).await.unwrap();
-    let original = mint
-        .localstore()
-        .get_condition(&condition)
-        .await
-        .unwrap()
-        .unwrap();
     let conflicting = create_numeric_oracle_witness(&oracle, 60000, 10, false, 5);
-    assert!(matches!(
-        mint.process_redeem_outcome(redemption(&mint, inputs, Some(&conflicting)))
-            .await,
-        Err(Error::ConflictingOracleAttestations)
-    ));
+    assert_eq!(code(submit(&mint, &condition, &conflicting).await), 13049);
     let preserved = mint
-        .localstore()
-        .get_condition(&condition)
+        .get_condition_with_oracle_sigs(&condition, true)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(preserved.oracle_sigs, original.oracle_sigs);
-    assert_eq!(preserved.attested_at, original.attested_at);
+    assert_eq!(preserved, original);
 }
 
 #[tokio::test]
@@ -496,7 +515,7 @@ async fn test_d2_numeric_request_aggregation_and_separate_floors() {
     for (collection, aggregate) in [("HI", true), ("LO", true), ("HI", false), ("LO", false)] {
         let mint = create_test_mint().await.unwrap();
         let funding = mint_test_proofs(&mint, Amount::from(7)).await.unwrap();
-        let (_condition, keysets) = register_numeric_condition(&mint, 0, 100000).await;
+        let (condition, keysets) = register_numeric_condition(&mint, 0, 100000).await;
         let keyset = keysets[collection];
         let keys = mint.keyset_pubkeys(&keyset).unwrap().keysets.remove(0).keys;
         let fees = (
@@ -516,6 +535,7 @@ async fn test_d2_numeric_request_aggregation_and_separate_floors() {
         assert_eq!(inputs.len(), 7);
         assert!(inputs.iter().all(|proof| proof.amount == Amount::ONE));
         let witness = create_numeric_oracle_witness(&create_test_oracle(), 50000, 10, false, 5);
+        submit(&mint, &condition, &witness).await.unwrap();
         let single = inputs.pop().unwrap();
         let single_y = single.y().unwrap();
         assert!(matches!(

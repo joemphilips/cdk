@@ -46,9 +46,9 @@ pub enum Error {
     /// Oracle announcement verification failed
     #[error("Oracle announcement verification failed: {0}")]
     OracleAnnouncementVerificationFailed(String),
-    /// Conditional keyset requires oracle witness
-    #[error("Conditional keyset requires oracle witness")]
-    ConditionalKeysetRequiresWitness,
+    /// No attestation recorded for this condition
+    #[error("No attestation recorded for this condition")]
+    AttestationNotRecorded,
     /// Oracle has not attested to this outcome collection
     #[error("Oracle has not attested to this outcome collection")]
     OracleNotAttestedOutcome,
@@ -384,7 +384,8 @@ impl Default for NutCtfNumericSettings {
 /// POST /v1/redeem_outcome request body
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedeemOutcomeRequest {
-    /// Input proofs from a single conditional keyset, with oracle witness
+    /// Input proofs from a single conditional keyset. The mint pays from its
+    /// recorded result and ignores an oracle witness.
     pub inputs: Proofs,
     /// Output blinded messages using a regular keyset
     pub outputs: Vec<BlindedMessage>,

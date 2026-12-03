@@ -15,7 +15,7 @@ use cdk_common::nuts::nut_ctf::{
     CtfConvertRequest, NutCtfSettings, RedeemOutcomeRequest, RegisterConditionRequest,
     RegistrationFeeSetting,
 };
-use cdk_common::nuts::{Id, MeltQuoteState, MeltRequest, PreMintSecrets, Proofs, Witness};
+use cdk_common::nuts::{Id, MeltQuoteState, MeltRequest, PreMintSecrets, Proofs};
 use cdk_common::payment::{
     self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
     MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse, SettingsResponse,
@@ -189,7 +189,7 @@ async fn split_collateral(mint: &Mint, resolved: bool) -> HashMap<String, Proofs
         .collect();
     let response = mint
         .process_ctf_convert(CtfConvertRequest {
-            condition_id: condition.condition_id,
+            condition_id: condition.condition_id.clone(),
             parent_collection_id: None,
             inputs: HashMap::from([("*".to_string(), collateral)]),
             outputs: outputs
@@ -219,10 +219,13 @@ async fn split_collateral(mint: &Mint, resolved: bool) -> HashMap<String, Proofs
         })
         .collect();
     if resolved {
-        let mut winner = proofs.get_mut("YES").unwrap().pop().unwrap();
-        winner.witness = Some(Witness::OracleWitness(create_oracle_witness(
-            &oracle, "YES",
-        )));
+        let winner = proofs.get_mut("YES").unwrap().pop().unwrap();
+        mint.process_condition_attestation(
+            &condition.condition_id,
+            create_oracle_witness(&oracle, "YES"),
+        )
+        .await
+        .unwrap();
         mint.process_redeem_outcome(RedeemOutcomeRequest {
             inputs: vec![winner],
             outputs: premint(mint, regular, Amount::from(4095), SplitTarget::None)

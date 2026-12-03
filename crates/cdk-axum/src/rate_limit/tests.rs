@@ -142,6 +142,13 @@ async fn each_route_uses_its_class_bucket() {
         ("value_write", post("/v1/ctf/convert", CLIENT)),
         ("value_write", post("/v1/redeem_outcome", CLIENT)),
         ("value_write", post("/v1/conditions", CLIENT)),
+        (
+            "value_write",
+            post(
+                "/v1/conditions/0000000000000000000000000000000000000000000000000000000000000000/attestation",
+                CLIENT,
+            ),
+        ),
         ("read", get("/v1/conditions", CLIENT)),
         ("read", get("/v1/conditional_keysets", CLIENT)),
     ]);
