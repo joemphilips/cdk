@@ -46,7 +46,11 @@ pub fn validate_announcement_set(
             ));
         }
     }
-    let size = minimal_submission_bytes(first, threshold)?;
+    // Each announcement can carry its own nonce count; take the largest.
+    let mut size = 0;
+    for announcement in announcements {
+        size = size.max(minimal_submission_bytes(announcement, threshold)?);
+    }
     if size > MAX_ATTESTATION_SUBMISSION_BYTES {
         return Err(announcement_set_error(format!(
             "the smallest attestation submission needs {size} bytes, above the limit of {MAX_ATTESTATION_SUBMISSION_BYTES}"
