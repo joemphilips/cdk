@@ -36,11 +36,6 @@ pub(crate) const MAX_CTF_CONVERT_BODY_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(feature = "conditional-tokens")]
 const MAX_CTF_MULTI_REQUEST_BYTES: usize = 1024 * 1024;
 
-/// Oracle evidence is small. The cap bounds the JSON parse for every client,
-/// also for the engine class, which has no other body cap.
-#[cfg(feature = "conditional-tokens")]
-pub(crate) const MAX_CONDITION_ATTESTATION_BODY_BYTES: usize = 16 * 1024;
-
 #[cfg(feature = "conditional-tokens")]
 const UNADVERTISED_MULTI_PARTY_LIMITS: CtfSettlementLimits = CtfSettlementLimits {
     max_request_bytes: MAX_CTF_MULTI_REQUEST_BYTES,
@@ -1270,7 +1265,12 @@ pub(crate) async fn post_condition_attestation(
         .process_condition_attestation(&condition_id, payload)
         .await
         .map_err(|err| {
-            tracing::error!("Could not record condition attestation: {}", err);
+            // A definitive failure is a refusal of the submitted evidence.
+            if err.is_definitive_failure() {
+                tracing::warn!("Refused condition attestation: {}", err);
+            } else {
+                tracing::error!("Could not record condition attestation: {}", err);
+            }
             into_response(err)
         })?;
     Ok(Json(response))
@@ -2307,7 +2307,10 @@ mod oracle_evidence_http_tests {
             .body(body)
             .unwrap()
         };
-        let oversized = Body::from(vec![b' '; super::MAX_CONDITION_ATTESTATION_BODY_BYTES + 1]);
+        let oversized = Body::from(vec![
+            b' ';
+            cdk::nuts::nut_ctf::MAX_ATTESTATION_SUBMISSION_BYTES + 1
+        ]);
         let response = router.clone().oneshot(submit(oversized)).await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let mut uppercase = serde_json::to_value(&witness).unwrap();

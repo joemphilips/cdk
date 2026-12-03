@@ -132,7 +132,10 @@ pub async fn create_mint_router_with_custom_cache(
                     "/conditions/{condition_id}/attestation",
                     post(post_condition_attestation),
                 )
-                .layer(DefaultBodyLimit::max(MAX_CONDITION_ATTESTATION_BODY_BYTES)),
+                // Also caps the engine class, which has no other body cap.
+                .layer(DefaultBodyLimit::max(
+                    cdk::nuts::nut_ctf::MAX_ATTESTATION_SUBMISSION_BYTES,
+                )),
         )
         .merge(
             Router::new()

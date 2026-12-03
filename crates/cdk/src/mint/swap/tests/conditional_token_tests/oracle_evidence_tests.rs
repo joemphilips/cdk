@@ -2,7 +2,23 @@
 //! its record, and independent numeric floors.
 
 use super::*;
-use cdk_common::nuts::nut_ctf::{AttestationStatus, ConditionInfo, OracleWitness};
+use cdk_common::nuts::nut_ctf::test_helpers::TestOracle;
+use cdk_common::nuts::nut_ctf::{
+    AttestationStatus, ConditionInfo, OracleWitness, MAX_ATTESTATION_SUBMISSION_BYTES,
+};
+
+/// A third oracle with its own key and nonce.
+fn create_test_oracle_3() -> TestOracle {
+    let secp = Secp256k1::new();
+    let secret_key = CoordinatorSecretKey::from_slice(&[0x66; 32]).unwrap();
+    let nonce_secret = CoordinatorSecretKey::from_slice(&[0x77; 32]).unwrap();
+    TestOracle {
+        public_key: secret_key.x_only_public_key(&secp).0,
+        secret_key,
+        nonce_public: nonce_secret.x_only_public_key(&secp).0,
+        nonce_secret,
+    }
+}
 
 struct EvidenceFixture {
     condition_id: String,
@@ -224,15 +240,26 @@ async fn assert_refusals_before_record(mint: &Mint, fixture: &EvidenceFixture) {
 }
 
 async fn assert_threshold_and_closed_condition(mint: &Mint, name: &str) {
-    let (oracle, other) = (create_test_oracle(), create_test_oracle_2());
+    let oracles = [
+        create_test_oracle(),
+        create_test_oracle_2(),
+        create_test_oracle_3(),
+    ];
+    let [oracle, other, third] = &oracles;
     let event = format!("threshold-{name}");
-    let (_, first) = create_test_announcement(&oracle, &["YES", "NO"], &event);
-    let (_, second) = create_test_announcement(&other, &["YES", "NO"], &event);
-    let mut request = enum_condition_request(&event, vec![first, second]);
+    let announcements = oracles
+        .iter()
+        .map(|oracle| create_test_announcement(oracle, &["YES", "NO"], &event).1)
+        .collect();
+    let mut request = enum_condition_request(&event, announcements);
     request.threshold = 2;
     let condition_id = mint.register_condition(request).await.unwrap().condition_id;
-    let single = create_oracle_witness(&oracle, "YES");
+    let single = create_oracle_witness(oracle, "YES");
     assert_eq!(code(submit(mint, &condition_id, &single).await), 13027);
+    // Every entry is verified before outcomes are compared.
+    let mut mixed = create_multi_oracle_witness(&[(oracle, "YES"), (other, "NO"), (third, "YES")]);
+    mixed.oracle_sigs[2].oracle_sig = Some("00".repeat(64));
+    assert_eq!(code(submit(mint, &condition_id, &mixed).await), 13010);
     let mut closed = mint
         .localstore()
         .get_condition(&condition_id)
@@ -240,12 +267,15 @@ async fn assert_threshold_and_closed_condition(mint: &Mint, name: &str) {
         .unwrap()
         .unwrap();
     assert!(closed.oracle_sigs.is_none());
-    let both = create_multi_oracle_witness(&[(&oracle, "YES"), (&other, "YES")]);
+    let both = create_multi_oracle_witness(&[(oracle, "YES"), (other, "YES")]);
     let info = submit(mint, &condition_id, &both).await.unwrap();
     assert_eq!(
         info.attestation.unwrap().oracle_sigs.as_ref(),
         Some(&both.oracle_sigs)
     );
+    // A different outcome conflicts with the record before the threshold applies.
+    let single = create_oracle_witness(third, "NO");
+    assert_eq!(code(submit(mint, &condition_id, &single).await), 13049);
 
     // A condition that is not pending and has no record accepts no result.
     closed.condition_id = "ab".repeat(32);
@@ -448,6 +478,62 @@ async fn test_unparsable_redemption_witness_is_refused() {
     assert!(serde_json::from_value::<RedeemOutcomeRequest>(body).is_err());
 }
 
+/// Registration refuses a condition exactly when its smallest valid submission,
+/// signed by `threshold` oracles, is larger than the submission body cap.
+#[tokio::test]
+async fn test_registration_refuses_a_result_that_cannot_be_submitted() {
+    let mint = create_test_mint().await.unwrap();
+    let oracles = [create_test_oracle(), create_test_oracle_2()];
+    let mut accepted = Vec::new();
+    for digits in 58..=64u16 {
+        let event = format!("submission-limit-{digits}");
+        let announcements = oracles
+            .iter()
+            .map(|oracle| {
+                create_digit_decomposition_announcement(oracle, 10, false, digits, "sat", 0, &event)
+                    .1
+            })
+            .collect();
+        let request = RegisterConditionRequest {
+            threshold: 2,
+            tags: Vec::new(),
+            announcements,
+            collateral: Some("sat".to_string()),
+            outcome_collections: Some(vec!["HI".to_string(), "LO".to_string()]),
+            fee: None,
+            outputs: None,
+            condition_type: "numeric".to_string(),
+            lo_bound: Some(0),
+            hi_bound: Some(100),
+            precision: Some(0),
+        };
+        let evidence = OracleWitness {
+            oracle_sigs: oracles
+                .iter()
+                .flat_map(|oracle| {
+                    create_numeric_oracle_witness(oracle, 0, 10, false, digits).oracle_sigs
+                })
+                .collect(),
+        };
+        let size = serde_json::to_vec(&evidence).unwrap().len();
+        match mint.register_condition(request).await {
+            Ok(response) => {
+                assert!(size <= MAX_ATTESTATION_SUBMISSION_BYTES, "{digits}: {size}");
+                submit(&mint, &response.condition_id, &evidence)
+                    .await
+                    .unwrap();
+                accepted.push(digits);
+            }
+            refused => {
+                assert!(size > MAX_ATTESTATION_SUBMISSION_BYTES, "{digits}: {size}");
+                assert_eq!(code(refused), 13011, "{digits}");
+            }
+        }
+    }
+    // The range crosses the limit: the largest accepted condition is followed by a refusal.
+    assert!(!accepted.is_empty() && accepted.len() < 7, "{accepted:?}");
+}
+
 #[tokio::test]
 async fn test_d2_numeric_shape_digit_positions_and_conflict() {
     let mint = create_test_mint().await.unwrap();
@@ -495,6 +581,11 @@ async fn test_d2_numeric_shape_digit_positions_and_conflict() {
             .unwrap()
             .oracle_sigs
             .is_none());
+    }
+    // Before the record, a numeric redemption is never reported as a loss.
+    for evidence in [Some(&witness), None] {
+        let request = redemption(&mint, inputs.clone(), evidence);
+        assert_eq!(code(mint.process_redeem_outcome(request).await), 13014);
     }
     let original = submit(&mint, &condition, &witness).await.unwrap();
     let mut request = redemption(&mint, inputs, None);

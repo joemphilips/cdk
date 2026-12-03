@@ -9,7 +9,7 @@ use dlc_messages::oracle_msgs::{
 };
 use dlc_messages::ser_impls::read_as_tlv;
 
-use super::Error;
+use super::{Error, OracleSig, OracleWitness, MAX_ATTESTATION_SUBMISSION_BYTES};
 
 /// Validate the invariants shared by every announcement in one condition.
 pub fn validate_announcement_set(
@@ -46,8 +46,58 @@ pub fn validate_announcement_set(
             ));
         }
     }
+    let size = minimal_submission_bytes(first, threshold)?;
+    if size > MAX_ATTESTATION_SUBMISSION_BYTES {
+        return Err(announcement_set_error(format!(
+            "the smallest attestation submission needs {size} bytes, above the limit of {MAX_ATTESTATION_SUBMISSION_BYTES}"
+        )));
+    }
 
     Ok(())
+}
+
+/// The compact JSON size of the smallest submission that records the result
+/// with the largest evidence: `threshold` entries with one signature for each
+/// announced nonce and, for an enum event, the longest outcome.
+fn minimal_submission_bytes(
+    announcement: &OracleAnnouncement,
+    threshold: u32,
+) -> Result<usize, Error> {
+    let signature = "0".repeat(128);
+    let entry = OracleSig {
+        oracle_pubkey: "0".repeat(64),
+        oracle_sig: None,
+        outcome: None,
+        digit_sigs: None,
+    };
+    let entries: Vec<OracleSig> = match &announcement.oracle_event.event_descriptor {
+        EventDescriptor::EnumEvent(EnumEventDescriptor { outcomes }) => outcomes
+            .iter()
+            .map(|outcome| OracleSig {
+                oracle_sig: Some(signature.clone()),
+                outcome: Some(outcome.clone()),
+                ..entry.clone()
+            })
+            .collect(),
+        EventDescriptor::DigitDecompositionEvent(_) => vec![OracleSig {
+            digit_sigs: Some(vec![
+                signature;
+                announcement.oracle_event.oracle_nonces.len()
+            ]),
+            ..entry
+        }],
+    };
+    let mut largest = 0;
+    for entry in entries {
+        let submission = OracleWitness {
+            oracle_sigs: vec![entry; threshold as usize],
+        };
+        let size = serde_json::to_vec(&submission)
+            .map_err(|err| Error::Dlc(err.to_string()))?
+            .len();
+        largest = largest.max(size);
+    }
+    Ok(largest)
 }
 
 fn announcement_set_error(message: impl Into<String>) -> Error {
@@ -265,7 +315,7 @@ mod tests {
         create_digit_decomposition_announcement, create_oracle_witness, create_test_announcement,
         create_test_oracle, create_test_oracle_2, sign_ctf_attestation,
     };
-    use crate::nuts::nut_ctf::to_hex;
+    use crate::nuts::nut_ctf::{to_hex, MAX_ATTESTATION_SUBMISSION_BYTES};
 
     #[test]
     fn test_d2_numeric_signed_full_range_and_overflow_refusal() {
@@ -498,6 +548,27 @@ mod tests {
 
         assert!(validate_announcement_set(&[first.clone(), wrong_event], 2).is_err());
         assert!(validate_announcement_set(&[first, wrong_order], 2).is_err());
+    }
+
+    #[test]
+    fn announcement_set_requires_a_result_that_fits_one_submission() {
+        let oracle = create_test_oracle();
+        // A real signed submission grows by one byte for each ASCII outcome character.
+        let base = serde_json::to_vec(&create_oracle_witness(&oracle, "x"))
+            .expect("json")
+            .len();
+        let largest = "x".repeat(1 + MAX_ATTESTATION_SUBMISSION_BYTES - base);
+        let witness = create_oracle_witness(&oracle, &largest);
+        let size = serde_json::to_vec(&witness).expect("json").len();
+        assert_eq!(size, MAX_ATTESTATION_SUBMISSION_BYTES);
+        let (fits, _) = create_test_announcement(&oracle, &[&largest, "NO"], "evt");
+        assert!(validate_announcement_set(&[fits], 1).is_ok());
+        let over = format!("{largest}x");
+        let (too_large, _) = create_test_announcement(&oracle, &["NO", &over], "evt");
+        assert!(matches!(
+            validate_announcement_set(&[too_large], 1),
+            Err(Error::OracleAnnouncementVerificationFailed(_))
+        ));
     }
 
     #[test]

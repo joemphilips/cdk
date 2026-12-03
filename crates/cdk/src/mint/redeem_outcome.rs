@@ -56,6 +56,7 @@ fn verify_threshold(condition: &StoredCondition, witness: &OracleWitness) -> Res
     }
     witness.validate_shape(numeric)?;
     let mut result: Option<String> = None;
+    let mut conflicting = false;
     for entry in &witness.oracle_sigs {
         let key = from_hex(&entry.oracle_pubkey)?;
         let registered_key = to_hex(&key);
@@ -110,16 +111,26 @@ fn verify_threshold(condition: &StoredCondition, witness: &OracleWitness) -> Res
             dlc::verify_oracle_attestation(&key, &signature, outcome, &nonces[0])?;
             normalized
         };
-        if result.as_ref().is_some_and(|previous| previous != &value) {
-            tracing::warn!(condition_id = %condition.condition_id, "Conflicting valid oracle attestations");
-            return Err(Error::ConflictingOracleAttestations);
-        }
+        conflicting |= result.as_ref().is_some_and(|previous| previous != &value);
         result = Some(value);
+    }
+    // NUT-CTF submission steps 4 and 5: every entry verified above, so compare
+    // the outcomes, also with an existing record, before the threshold. The
+    // locked compare in `record_attestation` stays authoritative.
+    let result = result.ok_or(Error::OracleThresholdNotMet)?;
+    if conflicting
+        || condition
+            .winning_outcome
+            .as_ref()
+            .is_some_and(|recorded| recorded != &result)
+    {
+        tracing::warn!(condition_id = %condition.condition_id, "Conflicting valid oracle attestations");
+        return Err(Error::ConflictingOracleAttestations);
     }
     if witness.oracle_sigs.len() < condition.threshold as usize {
         return Err(Error::OracleThresholdNotMet);
     }
-    result.ok_or(Error::OracleThresholdNotMet)
+    Ok(result)
 }
 
 /// The recorded result. Redemption parses an input witness but never reads it.
