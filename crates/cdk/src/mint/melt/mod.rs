@@ -881,7 +881,7 @@ impl Mint {
             .chain(
                 request
                     .outputs()
-                    .into_iter()
+                    .iter()
                     .flatten()
                     .map(|output| output.keyset_id),
             )

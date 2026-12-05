@@ -196,7 +196,9 @@ pub async fn create_mint_router_with_custom_cache(
     Ok(mint_router)
 }
 
-#[cfg(all(test, feature = "conditional-tokens"))]
+// A plain cfg(test) lets clippy apply allow-unwrap-in-tests to this module.
+#[cfg(test)]
+#[cfg(feature = "conditional-tokens")]
 mod pagination_tests;
 
 #[cfg(all(test, feature = "conditional-tokens"))]

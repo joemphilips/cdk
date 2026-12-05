@@ -281,7 +281,7 @@ async fn assert_unchanged(
         .all(Option::is_none));
     let blinded: Vec<_> = request
         .outputs()
-        .into_iter()
+        .iter()
         .flatten()
         .map(|output| output.blinded_secret)
         .collect();

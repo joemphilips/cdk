@@ -458,7 +458,7 @@ impl OracleWitness {
                     return Err(Error::InvalidOracleSignature);
                 }
             } else if entry.digit_sigs.is_some()
-                || entry.outcome.as_ref().is_none_or(|value| value.is_empty())
+                || entry.outcome.as_ref().is_none_or(String::is_empty)
                 || entry
                     .oracle_sig
                     .as_ref()
