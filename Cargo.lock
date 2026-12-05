@@ -1584,6 +1584,7 @@ version = "0.18.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "bip39",
  "bitcoin",
  "bitcoincore-rpc",
@@ -1620,6 +1621,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tower-http",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",

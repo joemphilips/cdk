@@ -64,6 +64,7 @@ uuid = { workspace = true, features = ["js"] }
 [dev-dependencies]
 bip39 = { workspace = true, features = ["rand"] }
 anyhow.workspace = true
+axum.workspace = true
 cdk-axum = { workspace = true }
 cdk-fake-wallet = { workspace = true }
 cdk-signatory = { workspace = true }
@@ -71,6 +72,7 @@ cdk-postgres = { workspace = true }
 cdk-ffi = { workspace = true, features = ["npubcash", "bip353"] }
 tower-http = { workspace = true, features = ["cors"] }
 nwc = { version = "0.45.0", default-features = false }
+tower-service = "0.3"
 
 [lints.rust]
 unsafe_code = "forbid"

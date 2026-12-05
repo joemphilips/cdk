@@ -282,6 +282,8 @@ async fn start_ldk_mint(
         rgs_url: None,
         webserver_host: Some("127.0.0.1".to_string()),
         webserver_port: Some(port + 1), // Use next port for web interface
+        // No token: the web UI does not start in regtest.
+        webserver_token: None,
         ldk_node_mnemonic: Some(mnemonics.ldk_node.to_string()),
     };
 
