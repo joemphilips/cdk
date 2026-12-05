@@ -31,8 +31,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 cdk-common = { workspace = true, features = ["test", "test-utils"] }
-# Needed at macro-expansion sites of cdk-common's `*_db_test!` macros
-paste.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { workspace = true, features = ["js"] }
