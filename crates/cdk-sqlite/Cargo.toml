@@ -31,6 +31,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 cdk-common = { workspace = true, features = ["test", "test-utils"] }
+# test-utils turns on conditional tokens in cdk-common. cdk-sql-common must match.
+cdk-sql-common = { workspace = true, features = ["conditional-tokens"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { workspace = true, features = ["js"] }

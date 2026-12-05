@@ -36,6 +36,8 @@ percent-encoding = "2"
 [dev-dependencies]
 serde_json.workspace = true
 cdk-common = { workspace = true, features = ["test", "test-utils"] }
+# test-utils turns on conditional tokens in cdk-common. cdk-sql-common must match.
+cdk-sql-common = { workspace = true, features = ["conditional-tokens"] }
 tokio = { workspace = true, features = ["process"] }
 
 [lints]

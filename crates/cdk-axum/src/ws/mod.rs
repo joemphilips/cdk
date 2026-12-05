@@ -297,7 +297,8 @@ mod tests {
                 HashMap::new(),
                 max_inputs,
                 max_outputs,
-                #[cfg(feature = "conditional-tokens")]
+                // The cdk dev-dependency enables test-utils, so cdk always has
+                // conditional tokens in tests, with or without this feature.
                 cdk::nuts::nut_ctf::MAX_OUTCOMES,
             )
             .await
