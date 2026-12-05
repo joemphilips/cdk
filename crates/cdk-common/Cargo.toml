@@ -23,7 +23,7 @@ prometheus = ["cdk-prometheus/default"]
 # `http` selects the default `bitreq` backend so any crate enabling HTTP support
 # gets a working client. Add `cdk-http-client/reqwest` to override (it takes
 # precedence; the backends are additive).
-http = ["dep:cdk-http-client", "cdk-http-client/bitreq"]
+http = ["dep:cdk-http-client", "cdk-http-client/bitreq", "dep:jsonwebtoken"]
 grpc = ["dep:tonic"]
 # Keep cdk-common's bip353 in lockstep with the http client's, so the
 # `Transport::resolve_dns_txt` gate (and the rate limiter's decorator of it)
@@ -47,7 +47,7 @@ anyhow.workspace = true
 serde_json.workspace = true
 web-time.workspace = true
 parking_lot = "0.12.5"
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 cdk-http-client = { workspace = true, default-features = false, optional = true }
 
