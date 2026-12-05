@@ -517,7 +517,9 @@
           // {
             pname = "cdk-workspace-clippy-all-targets";
             cargoArtifacts = workspaceDeps;
-            buildPhaseCargoCommand = "cargo clippy --workspace --all-targets -- -D warnings";
+            # Dev-dependencies turn on conditional tokens in the core crates, so
+            # lint every member with the feature, as the bitCaster mint builds.
+            buildPhaseCargoCommand = "cargo clippy --workspace --all-targets --features conditional-tokens -- -D warnings";
             doCheck = false;
             installPhaseCommand = "mkdir -p $out";
           }

@@ -535,7 +535,7 @@ test-nutshell:
 
 
 # run `cargo clippy` on everything
-clippy *ARGS="--workspace --all-targets":
+clippy *ARGS="--workspace --all-targets --features conditional-tokens":
   cargo clippy {{ARGS}} -- -D warnings
 
 # run `cargo clippy --fix` on everything
