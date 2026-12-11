@@ -9,12 +9,21 @@ use tokio_postgres::{Client, Error as PgError, Statement as PgStatement};
 
 use crate::value::PgValue;
 
-/// A PostgreSQL error with its source chain, for the log. The text of a server error has only its
-/// severity, its SQLSTATE code and its message, because its detail, hint and context can contain
-/// row values. No part of the chain contains the parameters of a query or the connection string.
+/// A PostgreSQL error of the mint database. Its text is the text of the PostgreSQL error, for
+/// example "db error", because a mint response can contain it. Its debug text, which the logs use,
+/// adds the source chain. A server error in the chain has only its severity, its SQLSTATE code and
+/// its message, because its detail, hint and context can contain row values. Neither text contains
+/// the parameters of a query or the connection string. The error has no source, because the text
+/// of a server error contains its detail.
 pub(crate) struct PgErrorChain(pub(crate) PgError);
 
 impl fmt::Display for PgErrorChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl fmt::Debug for PgErrorChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)?;
         let mut source = std::error::Error::source(&self.0);
@@ -31,17 +40,11 @@ impl fmt::Display for PgErrorChain {
     }
 }
 
-// `run_db_operation` logs a failed query with this text.
-impl fmt::Debug for PgErrorChain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
+impl std::error::Error for PgErrorChain {}
 
 #[inline(always)]
 fn to_pgsql_error(err: PgErrorChain) -> Error {
-    let err = err.0;
-    if let Some(err) = err.as_db_error() {
+    if let Some(err) = err.0.as_db_error() {
         let code = err.code().to_owned();
         if code == SqlState::INTEGRITY_CONSTRAINT_VIOLATION || code == SqlState::UNIQUE_VIOLATION {
             return Error::Duplicate;
@@ -275,7 +278,7 @@ mod tests {
             .unwrap()
             .bind("id", 1i64)
             .bind("secret", SECRET);
-        assert!(conn.execute(insert).await.is_err());
+        let err = conn.execute(insert).await.unwrap_err();
         drop(guard);
         let log = log.text();
         let chain = r#"db error: ERROR 23514: new row for relation "secret_row" violates check constraint "secret_row_secret_check""#;
@@ -283,6 +286,15 @@ mod tests {
         // The detail of this server error has the row, with the bound parameter.
         assert!(!log.contains(SECRET), "{log}");
         assert!(!log.contains("Failing row"), "{log}");
+        // The mint logs a database error with its debug text, and a response contains its text.
+        let debug = format!("{err:?}");
+        assert!(debug.contains(chain), "{debug}");
+        assert!(
+            !debug.contains(SECRET) && !debug.contains("Failing row"),
+            "{debug}"
+        );
+        assert_eq!(err.to_string(), "db error");
+        assert!(std::error::Error::source(&err).is_none());
         let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
         conn.batch(query(&drop_schema).unwrap()).await.unwrap();
     }

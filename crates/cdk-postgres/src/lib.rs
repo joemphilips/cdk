@@ -177,8 +177,8 @@ impl DatabasePool for PgConnectionPool {
 // source chain here.
 fn connection_error(err: PgError) -> Error {
     let err = db::PgErrorChain(err);
-    tracing::error!("PostgreSQL connection failed: {err}");
-    Error::Database(Box::new(err.0))
+    tracing::error!("PostgreSQL connection failed: {err:?}");
+    Error::Database(Box::new(err))
 }
 
 /// A postgres connection
