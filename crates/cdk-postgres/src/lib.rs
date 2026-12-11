@@ -173,6 +173,14 @@ impl DatabasePool for PgConnectionPool {
     }
 }
 
+// The caller gets this error once and logs only its text, for example "db error". Thus log its
+// source chain here.
+fn connection_error(err: PgError) -> Error {
+    let err = db::PgErrorChain(err);
+    tracing::error!("PostgreSQL connection failed: {err}");
+    Error::Database(Box::new(err.0))
+}
+
 /// A postgres connection
 #[derive(Debug)]
 pub struct PostgresConnection {
@@ -200,7 +208,7 @@ impl PostgresConnection {
                     "#
             ))
             .await
-            .map_err(|e| Error::Database(Box::new(e)))
+            .map_err(connection_error)
         }
 
         tokio::spawn(async move {
@@ -219,8 +227,7 @@ impl PostgresConnection {
                     let (client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
-                            *error_clone.lock().await =
-                                Some(cdk_common::database::Error::Database(Box::new(err)));
+                            *error_clone.lock().await = Some(connection_error(err));
                             stale.store(true, std::sync::atomic::Ordering::Release);
                             notify_clone.notify_waiters();
                             return;
@@ -249,8 +256,7 @@ impl PostgresConnection {
                     let (client, connection) = match connection_config.connect(tls).await {
                         Ok((client, connection)) => (client, connection),
                         Err(err) => {
-                            *error_clone.lock().await =
-                                Some(cdk_common::database::Error::Database(Box::new(err)));
+                            *error_clone.lock().await = Some(connection_error(err));
                             stale.store(true, std::sync::atomic::Ordering::Release);
                             notify_clone.notify_waiters();
                             return;
