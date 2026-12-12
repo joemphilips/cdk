@@ -2350,3 +2350,157 @@ where
         0
     );
 }
+
+/// Amounts above 32 bits round-trip unchanged. The msat on-chain routes reach
+/// them: the 5,000,000 sat maximum is 5 * 10^9 msat, and a 2^32 msat proof is a
+/// normal denomination of such an amount.
+pub async fn amounts_above_32_bits_round_trip<DB>(db: DB)
+where
+    DB: Database<Error> + KeysDatabase<Err = Error> + MintSignaturesDatabase<Err = Error>,
+{
+    use cashu::secret::Secret;
+
+    use crate::database::mint::test::setup_keyset;
+    use crate::database::mint::Proof;
+
+    const AMOUNT: u64 = 5_000_000_000;
+    const FEE: u64 = 3_000_000_000;
+    const DENOMINATION: u64 = 1 << 32;
+    let msat = |value| Amount::new(value, CurrencyUnit::Msat);
+
+    // A deposit: the requested amount, the payment and the issue.
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mint_quote = tx
+        .add_mint_quote(MintQuote::new(
+            None,
+            unique_string(),
+            CurrencyUnit::Msat,
+            Some(msat(AMOUNT)),
+            0,
+            PaymentIdentifier::CustomId(unique_string()),
+            None,
+            msat(0),
+            msat(0),
+            cashu::PaymentMethod::Known(KnownMethod::Onchain),
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        ))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut quote = tx.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    quote
+        .add_payment(msat(AMOUNT), unique_string(), None)
+        .unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let mut quote = tx.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    quote.add_issuance(msat(AMOUNT)).unwrap();
+    tx.update_mint_quote(&mut quote).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let stored = db.get_mint_quote(&mint_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.amount, Some(msat(AMOUNT)));
+    assert_eq!(stored.amount_paid(), msat(AMOUNT));
+    assert_eq!(stored.amount_issued(), msat(AMOUNT));
+    assert_eq!(stored.payments.len(), 1);
+    assert_eq!(stored.payments[0].amount, msat(AMOUNT));
+
+    // A withdrawal: the melt quote, the melt request and a change output.
+    let keyset_id = setup_keyset(&db).await;
+    let change_output = cashu::BlindedMessage {
+        blinded_secret: SecretKey::generate().public_key(),
+        keyset_id,
+        amount: Amount::from(DENOMINATION),
+        witness: None,
+    };
+    let melt_quote = MeltQuote::new(
+        None,
+        MeltPaymentRequest::Onchain {
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+        },
+        CurrencyUnit::Msat,
+        msat(AMOUNT),
+        msat(FEE),
+        0,
+        None,
+        None,
+        cashu::PaymentMethod::Known(KnownMethod::Onchain),
+        None,
+        // An on-chain melt quote has at least one fee option.
+        Some(1),
+    );
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_melt_quote(melt_quote.clone()).await.unwrap();
+    tx.add_melt_request(&melt_quote.id, msat(AMOUNT), msat(FEE))
+        .await
+        .unwrap();
+    tx.add_blinded_messages(
+        Some(&melt_quote.id),
+        std::slice::from_ref(&change_output),
+        &Operation::new_melt(
+            Amount::ZERO,
+            Amount::ZERO,
+            cashu::PaymentMethod::Known(KnownMethod::Onchain),
+        ),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let stored = db.get_melt_quote(&melt_quote.id).await.unwrap().unwrap();
+    assert_eq!(stored.amount(), msat(AMOUNT));
+    assert_eq!(stored.fee_reserve(), msat(FEE));
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    let request = tx
+        .get_melt_request_and_blinded_messages(&melt_quote.id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(request.inputs_amount, msat(AMOUNT));
+    assert_eq!(request.inputs_fee, msat(FEE));
+    assert_eq!(request.change_outputs, vec![change_output]);
+
+    // A proof and a blind signature of one 2^32 denomination.
+    let proof = Proof {
+        amount: Amount::from(DENOMINATION),
+        keyset_id,
+        secret: Secret::generate(),
+        c: SecretKey::generate().public_key(),
+        witness: None,
+        dleq: None,
+        p2pk_e: None,
+    };
+    let blinded_message = SecretKey::generate().public_key();
+    let signature = BlindSignature {
+        amount: Amount::from(DENOMINATION),
+        keyset_id,
+        c: SecretKey::generate().public_key(),
+        dleq: None,
+    };
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_proofs(
+        vec![proof.clone()],
+        None,
+        &Operation::new_swap(Amount::ZERO, Amount::ZERO, Amount::ZERO),
+    )
+    .await
+    .unwrap();
+    tx.add_blind_signatures(&[blinded_message], std::slice::from_ref(&signature), None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let stored = db.get_proofs_by_ys(&[proof.y().unwrap()]).await.unwrap();
+    assert_eq!(stored, vec![Some(proof)]);
+    let stored = db.get_blind_signatures(&[blinded_message]).await.unwrap();
+    assert_eq!(stored, vec![Some(signature)]);
+}

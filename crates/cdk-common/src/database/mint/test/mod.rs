@@ -445,6 +445,7 @@ macro_rules! mint_db_test {
             lock_melt_quote_and_related,
             get_unpaid_mint_quotes_expired_before,
             melt_outflow_since,
+            amounts_above_32_bits_round_trip,
         );
     };
     ($make_db_fn:ident, $($name:ident),+ $(,)?) => {
