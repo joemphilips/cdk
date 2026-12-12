@@ -1773,6 +1773,8 @@ mod tests {
                 trusted_pending_sat: 7_000,
                 pending_send_sat: 75_300,
                 tracked_addresses: 2,
+                // The one block applied above.
+                tip_height: 1,
             }
         );
     }
@@ -1822,6 +1824,8 @@ mod tests {
                     "trusted_pending".to_string(),
                     0
                 ),
+                // A new wallet without a sync is at the genesis block.
+                ("cdk_bdk_wallet_tip_height".to_string(), String::new(), 0),
             ]
         );
     }

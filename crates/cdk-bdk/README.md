@@ -109,13 +109,16 @@ does not skip affected blocks or substitute a genesis rescan for missing history
 A rollback with no replacement block is retried rather than reported as completed
 recovery.
 
-With the `prometheus` feature, each successful sync tick exports three gauges:
+With the `prometheus` feature, each successful sync tick exports four gauges:
 `cdk_bdk_wallet_balance_sat{kind="confirmed"|"trusted_pending"}`,
 `cdk_bdk_pending_send_sat` (amount plus allocated fee of each broadcast send
-that is not final), and `cdk_bdk_tracked_addresses`. A gauge has no value
-before the first successful tick. When a value cannot be read, the tick
-removes all three. A reader then sees no value, not 0. A failed sync tick does
-not change the gauges: they keep the values of the last successful tick.
+that is not final), `cdk_bdk_tracked_addresses`, and
+`cdk_bdk_wallet_tip_height` (the height of the local chain tip of the wallet).
+A gauge has no value before the first successful tick. When a value cannot be
+read, the tick removes all four. A reader then sees no value, not 0. A failed
+sync tick does not change the gauges: they keep the values of the last
+successful tick. A tip height that stays below the height of the chain source
+shows a sync lag.
 
 ## Finality and Confirmation Policy
 

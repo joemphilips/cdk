@@ -44,6 +44,9 @@ pub struct WalletGauges {
     pub pending_send_sat: u64,
     /// Number of tracked receive addresses.
     pub tracked_addresses: u64,
+    /// Height of the local chain tip of the wallet. A sync lag shows as a
+    /// height below the height of the chain source.
+    pub tip_height: u32,
 }
 
 /// A transaction relevant to the BDK wallet.
@@ -192,6 +195,7 @@ impl CdkBdk {
             trusted_pending_sat: balance.trusted_pending_sat,
             pending_send_sat,
             tracked_addresses,
+            tip_height: balance.synced_height,
         })
     }
 
@@ -207,6 +211,7 @@ impl CdkBdk {
                 gauges.trusted_pending_sat,
                 gauges.pending_send_sat,
                 gauges.tracked_addresses,
+                gauges.tip_height,
             ),
             Err(err) => {
                 cdk_prometheus::METRICS.clear_bdk_wallet();

@@ -88,6 +88,7 @@ pub struct CdkMetrics {
     bdk_wallet_balance: IntGaugeVec,
     bdk_pending_send: IntGaugeVec,
     bdk_tracked_addresses: IntGaugeVec,
+    bdk_wallet_tip_height: IntGaugeVec,
 }
 
 impl CdkMetrics {
@@ -128,7 +129,7 @@ impl CdkMetrics {
         )?;
         registry.register(Box::new(mint_liabilities.clone()))?;
 
-        let (bdk_wallet_balance, bdk_pending_send, bdk_tracked_addresses) =
+        let (bdk_wallet_balance, bdk_pending_send, bdk_tracked_addresses, bdk_wallet_tip_height) =
             Self::create_bdk_metrics(&registry)?;
 
         Ok(Self {
@@ -151,6 +152,7 @@ impl CdkMetrics {
             bdk_wallet_balance,
             bdk_pending_send,
             bdk_tracked_addresses,
+            bdk_wallet_tip_height,
         })
     }
 
@@ -163,7 +165,7 @@ impl CdkMetrics {
     /// Returns an error if any of the metrics cannot be created or registered
     fn create_bdk_metrics(
         registry: &Registry,
-    ) -> crate::Result<(IntGaugeVec, IntGaugeVec, IntGaugeVec)> {
+    ) -> crate::Result<(IntGaugeVec, IntGaugeVec, IntGaugeVec, IntGaugeVec)> {
         let bdk_wallet_balance = IntGaugeVec::new(
             prometheus::Opts::new(
                 "cdk_bdk_wallet_balance_sat",
@@ -191,7 +193,21 @@ impl CdkMetrics {
         )?;
         registry.register(Box::new(bdk_tracked_addresses.clone()))?;
 
-        Ok((bdk_wallet_balance, bdk_pending_send, bdk_tracked_addresses))
+        let bdk_wallet_tip_height = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "cdk_bdk_wallet_tip_height",
+                "Height of the local chain tip of the on-chain wallet",
+            ),
+            &[],
+        )?;
+        registry.register(Box::new(bdk_wallet_tip_height.clone()))?;
+
+        Ok((
+            bdk_wallet_balance,
+            bdk_pending_send,
+            bdk_tracked_addresses,
+            bdk_wallet_tip_height,
+        ))
     }
 
     /// Create and register HTTP metrics
@@ -393,6 +409,7 @@ impl CdkMetrics {
         trusted_pending_sat: u64,
         pending_send_sat: u64,
         tracked_addresses: u64,
+        tip_height: u32,
     ) {
         let capped = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         self.bdk_wallet_balance
@@ -407,6 +424,9 @@ impl CdkMetrics {
         self.bdk_tracked_addresses
             .with_label_values::<&str>(&[])
             .set(capped(tracked_addresses));
+        self.bdk_wallet_tip_height
+            .with_label_values::<&str>(&[])
+            .set(i64::from(tip_height));
     }
 
     /// Remove every on-chain wallet value, so that a reader sees no current value.
@@ -414,6 +434,7 @@ impl CdkMetrics {
         self.bdk_wallet_balance.reset();
         self.bdk_pending_send.reset();
         self.bdk_tracked_addresses.reset();
+        self.bdk_wallet_tip_height.reset();
     }
 
     /// Get the metrics registry
@@ -715,7 +736,7 @@ mod tests {
         let metrics = CdkMetrics::new().expect("metrics");
         assert!(bdk_samples(&metrics).is_empty());
 
-        metrics.set_bdk_wallet(1_000, 200, 30, 4);
+        metrics.set_bdk_wallet(1_000, 200, 30, 4, 850_000);
         assert_eq!(
             bdk_samples(&metrics),
             vec![
@@ -730,6 +751,11 @@ mod tests {
                     "cdk_bdk_wallet_balance_sat".to_string(),
                     "trusted_pending".to_string(),
                     200
+                ),
+                (
+                    "cdk_bdk_wallet_tip_height".to_string(),
+                    String::new(),
+                    850_000
                 ),
             ]
         );
