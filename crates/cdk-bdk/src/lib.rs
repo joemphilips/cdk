@@ -1223,12 +1223,28 @@ mod tests {
         sync_interval_secs: u64,
         chain_source: ChainSource,
     ) -> Result<(CdkBdk, tempfile::TempDir), Error> {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mnemonic = Mnemonic::from_str(TEST_MNEMONIC).expect("mnemonic");
-
         let kv = cdk_sqlite::mint::memory::empty()
             .await
             .expect("in-memory kv store");
+
+        build_test_instance_on_kv(
+            shutdown_timeout_secs,
+            batch_config.or_else(|| Some(batch_config_with_fallback())),
+            sync_interval_secs,
+            chain_source,
+            Arc::new(kv),
+        )
+    }
+
+    fn build_test_instance_on_kv(
+        shutdown_timeout_secs: u64,
+        batch_config: Option<BatchConfig>,
+        sync_interval_secs: u64,
+        chain_source: ChainSource,
+        kv: Arc<dyn KVStore<Err = cdk_common::database::Error> + Send + Sync>,
+    ) -> Result<(CdkBdk, tempfile::TempDir), Error> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mnemonic = Mnemonic::from_str(TEST_MNEMONIC).expect("mnemonic");
 
         let fee_reserve = FeeReserve {
             min_fee_reserve: Amount::new(1, CurrencyUnit::Sat).into(),
@@ -1241,8 +1257,8 @@ mod tests {
             chain_source,
             tmp.path().to_string_lossy().into_owned(),
             fee_reserve,
-            Arc::new(kv),
-            batch_config.or_else(|| Some(batch_config_with_fallback())),
+            kv,
+            batch_config,
             1,
             0,
             546,
@@ -1252,6 +1268,62 @@ mod tests {
         )?;
 
         Ok((backend, tmp))
+    }
+
+    /// A KV store that refuses each write while `refuse_writes` is set.
+    struct WriteRefusingKv {
+        inner: cdk_sqlite::mint::MintSqliteDatabase,
+        refuse_writes: AtomicBool,
+    }
+
+    #[async_trait]
+    impl cdk_common::database::KVStoreDatabase for WriteRefusingKv {
+        type Err = cdk_common::database::Error;
+
+        async fn kv_read(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+            key: &str,
+        ) -> Result<Option<Vec<u8>>, Self::Err> {
+            cdk_common::database::KVStoreDatabase::kv_read(
+                &self.inner,
+                primary_namespace,
+                secondary_namespace,
+                key,
+            )
+            .await
+        }
+
+        async fn kv_list(
+            &self,
+            primary_namespace: &str,
+            secondary_namespace: &str,
+        ) -> Result<Vec<String>, Self::Err> {
+            cdk_common::database::KVStoreDatabase::kv_list(
+                &self.inner,
+                primary_namespace,
+                secondary_namespace,
+            )
+            .await
+        }
+    }
+
+    #[async_trait]
+    impl KVStore for WriteRefusingKv {
+        async fn begin_transaction(
+            &self,
+        ) -> Result<
+            Box<dyn cdk_common::database::KVStoreTransaction<Self::Err> + Send + Sync>,
+            cdk_common::database::Error,
+        > {
+            if self.refuse_writes.load(Ordering::SeqCst) {
+                return Err(cdk_common::database::Error::Internal(
+                    "write refused".to_string(),
+                ));
+            }
+            KVStore::begin_transaction(&self.inner).await
+        }
     }
 
     /// Build a `CdkBdk` instance with its own local wallet directory but a
@@ -2444,6 +2516,73 @@ mod tests {
             }
             other => panic!("expected a failed intent, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_batch_failure_keeps_an_intent_that_could_not_be_marked_failed() {
+        let kv = Arc::new(WriteRefusingKv {
+            inner: cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("in-memory kv store"),
+            refuse_writes: AtomicBool::new(false),
+        });
+        let chain_source = ChainSource::Esplora(EsploraConfig {
+            url: "http://127.0.0.1:1".to_string(),
+            parallel_requests: 1,
+        });
+        let (backend, _tmp) = build_test_instance_on_kv(
+            5,
+            Some(BatchConfig::default()),
+            60,
+            chain_source,
+            kv.clone(),
+        )
+        .expect("build CdkBdk test instance");
+        fund_backend_wallet(&backend, 100_000).await;
+        let quote_id = QuoteId::UUID(Uuid::new_v4());
+        crate::send::payment_intent::SendIntent::new(
+            &backend.storage,
+            quote_id.to_string(),
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+            10_000,
+            1_000,
+            PaymentTier::Immediate,
+            PaymentMetadata::default(),
+        )
+        .await
+        .expect("store send intent");
+        let mut events = backend.payment_sender.subscribe();
+
+        // The batch fails without a fee estimate, and the store refuses to
+        // record the failure. A failure event would let the mint release the
+        // proofs while the next batch still pays the intent.
+        kv.refuse_writes.store(true, Ordering::SeqCst);
+        backend
+            .process_ready_intents()
+            .await
+            .expect_err("a batch without a fee estimate must fail");
+
+        assert!(
+            matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "no payment event may be sent"
+        );
+        let intent = backend
+            .storage
+            .get_send_intent_by_quote_id(&quote_id.to_string())
+            .await
+            .expect("lookup send intent")
+            .expect("send intent");
+        assert!(
+            matches!(
+                intent.state,
+                crate::send::payment_intent::record::SendIntentState::Pending { .. }
+            ),
+            "the intent stays pending for the next batch: {:?}",
+            intent.state
+        );
     }
 
     #[tokio::test]

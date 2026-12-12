@@ -18,14 +18,21 @@ use crate::types::PaymentTier;
 use crate::CdkBdk;
 
 impl CdkBdk {
+    /// Fail each intent and report each failure to the mint.
+    ///
+    /// The mint releases the proofs of a melt when it gets `PaymentFailed`.
+    /// Send the event only after the intent is stored as failed: an intent
+    /// that is still pending goes into the next batch, which pays it.
     async fn fail_send_intents(&self, intents: &[SendIntent<intent_state::Pending>], reason: &str) {
         for intent in intents {
             if let Err(err) = intent.clone().fail(&self.storage, reason.to_string()).await {
                 tracing::error!(
-                    "Failed to mark send intent {} failed after terminal batch failure: {}",
+                    "Failed to mark send intent {} failed after terminal batch failure; \
+                     the next batch tries it again: {}",
                     intent.intent_id,
                     err
                 );
+                continue;
             }
 
             if let Ok(quote_id) = QuoteId::from_str(&intent.quote_id) {
