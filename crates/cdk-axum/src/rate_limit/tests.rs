@@ -55,7 +55,7 @@ async fn router(config: Config) -> Router {
     crate::create_mint_router_with_custom_cache(
         mint,
         Default::default(),
-        vec!["bolt11".to_string()],
+        vec!["bolt11".to_string(), "onchain".to_string()],
         false,
         Some(Arc::new(RateLimiter::new(&config).unwrap())),
     )
@@ -136,6 +136,15 @@ async fn each_route_uses_its_class_bucket() {
         ("read", get("/v1/keys", CLIENT)),
         ("read", get("/v1/keysets", CLIENT)),
         ("read", get("/v1/mint/quote/bolt11/abc", CLIENT)),
+        // The NUT-30 on-chain routes are the generic method routes.
+        ("value_write", post("/v1/mint/onchain", CLIENT)),
+        ("value_write", post("/v1/mint/onchain/batch", CLIENT)),
+        ("value_write", post("/v1/melt/onchain", CLIENT)),
+        ("quote", post("/v1/mint/quote/onchain", CLIENT)),
+        ("quote", post("/v1/melt/quote/onchain", CLIENT)),
+        ("recovery", post("/v1/mint/quote/onchain/check", CLIENT)),
+        ("read", get("/v1/mint/quote/onchain/abc", CLIENT)),
+        ("read", get("/v1/melt/quote/onchain/abc", CLIENT)),
     ];
     #[cfg(feature = "conditional-tokens")]
     routes.extend([
