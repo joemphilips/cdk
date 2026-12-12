@@ -250,7 +250,7 @@ onchain_backend = "fakewallet"
 # # economy_deadline_secs = 86400     # optional override; default is 144 blocks * target_block_time_secs
 # #
 # # # --- Fee-rate sourcing ---
-# # fee_fallback_sat_per_vb = 2.0     # used only if chain source errors
+# # fee_fallback_sat_per_vb = 2.0     # used only if chain source errors; unset: melts fail
 # # fee_cache_ttl_secs = 60           # how long to reuse a tier's rate
 # #
 # # # --- Quote-time safety margins ---

@@ -1186,6 +1186,18 @@ mod tests {
             .expect("build CdkBdk test instance")
     }
 
+    /// The test chain source is unreachable, so a quote or a batch needs a
+    /// fallback fee rate.
+    fn batch_config_with_fallback() -> BatchConfig {
+        BatchConfig {
+            fee_estimation: FeeEstimationConfig {
+                fallback_sat_per_vb: Some(2.0),
+                ..FeeEstimationConfig::default()
+            },
+            ..BatchConfig::default()
+        }
+    }
+
     async fn build_test_instance_with_config(
         shutdown_timeout_secs: u64,
         batch_config: Option<BatchConfig>,
@@ -1230,7 +1242,7 @@ mod tests {
             tmp.path().to_string_lossy().into_owned(),
             fee_reserve,
             Arc::new(kv),
-            batch_config,
+            batch_config.or_else(|| Some(batch_config_with_fallback())),
             1,
             0,
             546,
@@ -1894,7 +1906,7 @@ mod tests {
     async fn test_new_rejects_invalid_fallback_fee_rate() {
         let batch_config = BatchConfig {
             fee_estimation: FeeEstimationConfig {
-                fallback_sat_per_vb: 0.0,
+                fallback_sat_per_vb: Some(0.0),
                 ..FeeEstimationConfig::default()
             },
             ..BatchConfig::default()
@@ -2055,7 +2067,7 @@ mod tests {
                 PaymentTier::Standard,
                 PaymentTier::Economy,
             ],
-            ..BatchConfig::default()
+            ..batch_config_with_fallback()
         };
         let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
             .await
@@ -2083,7 +2095,7 @@ mod tests {
     async fn test_configured_fee_index_resolves_by_position() {
         let batch_config = BatchConfig {
             fee_options: vec![PaymentTier::Immediate, PaymentTier::Economy],
-            ..BatchConfig::default()
+            ..batch_config_with_fallback()
         };
         let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
             .await
@@ -2141,7 +2153,7 @@ mod tests {
     async fn test_make_payment_omitted_fee_index_defaults_to_immediate() {
         let batch_config = BatchConfig {
             fee_options: vec![PaymentTier::Immediate, PaymentTier::Economy],
-            ..BatchConfig::default()
+            ..batch_config_with_fallback()
         };
         let (backend, _tmp) = build_test_instance_with_config(5, Some(batch_config), 60)
             .await
@@ -2208,6 +2220,60 @@ mod tests {
             .downcast_ref::<Error>()
             .expect("expected cdk-bdk backend error");
         assert!(matches!(backend_err, Error::NoSpendableUtxos));
+    }
+
+    /// The test chain source is unreachable, so it gives no fee estimate.
+    #[tokio::test]
+    async fn test_get_payment_quote_fails_without_a_fee_estimate() {
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(BatchConfig::default()), 60)
+            .await
+            .expect("build CdkBdk test instance");
+        fund_backend_wallet(&backend, 100_000).await;
+        let (_quote_id, options) = onchain_options_for(10_000);
+
+        backend
+            .get_payment_quote(&CurrencyUnit::Sat, options)
+            .await
+            .expect_err("a quote without a fee estimate must fail");
+    }
+
+    #[tokio::test]
+    async fn test_batch_build_fails_its_intents_without_a_fee_estimate() {
+        let (backend, _tmp) = build_test_instance_with_config(5, Some(BatchConfig::default()), 60)
+            .await
+            .expect("build CdkBdk test instance");
+        fund_backend_wallet(&backend, 100_000).await;
+        // An intent that a quote accepted while the source still gave estimates.
+        let quote_id = QuoteId::UUID(Uuid::new_v4());
+        crate::send::payment_intent::SendIntent::new(
+            &backend.storage,
+            quote_id.to_string(),
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+            10_000,
+            1_000,
+            PaymentTier::Immediate,
+            PaymentMetadata::default(),
+        )
+        .await
+        .expect("store send intent");
+
+        let err = backend
+            .process_ready_intents()
+            .await
+            .expect_err("a batch without a fee estimate must fail");
+
+        let intent = backend
+            .storage
+            .get_send_intent_by_quote_id(&quote_id.to_string())
+            .await
+            .expect("lookup send intent")
+            .expect("send intent");
+        match intent.state {
+            crate::send::payment_intent::record::SendIntentState::Failed { reason, .. } => {
+                assert_eq!(reason, err.to_string());
+            }
+            other => panic!("expected a failed intent, got {other:?}"),
+        }
     }
 
     #[tokio::test]

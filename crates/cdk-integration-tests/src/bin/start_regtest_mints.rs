@@ -526,6 +526,8 @@ fn apply_onchain_settings(settings: &mut cdk_mintd::config::Settings, bdk_mnemon
                 "standard".to_string(),
                 "economy".to_string(),
             ],
+            // A regtest node has no fee estimates.
+            fee_fallback_sat_per_vb: Some(2.0),
             ..Default::default()
         },
         num_confs: 1,

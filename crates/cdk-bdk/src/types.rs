@@ -14,8 +14,10 @@ pub const DEFAULT_TARGET_BLOCK_TIME_SECS: u64 = 600;
 /// the lower-level wallet sampling and input weight assumptions.
 #[derive(Debug, Clone)]
 pub struct FeeEstimationConfig {
-    /// Fee rate used when chain-source estimation fails, in sat/vB.
-    pub fallback_sat_per_vb: f64,
+    /// Fee rate used when chain-source estimation fails, in sat/vB. Without
+    /// it, a melt quote and a batch build fail when the chain source gives no
+    /// estimate: the backend does not guess a fee rate.
+    pub fallback_sat_per_vb: Option<f64>,
     /// How long a per-tier fee-rate estimate is cached, in seconds.
     pub cache_ttl_secs: u64,
     /// Maximum input count reserved at quote time.
@@ -29,7 +31,7 @@ pub struct FeeEstimationConfig {
 impl Default for FeeEstimationConfig {
     fn default() -> Self {
         Self {
-            fallback_sat_per_vb: 2.0,
+            fallback_sat_per_vb: None,
             cache_ttl_secs: 60,
             quote_max_input_count: 24,
             quote_fixed_safety_sat: 500,
@@ -99,9 +101,12 @@ impl BatchConfig {
             return Err("BDK batch_config.target_block_time must be greater than zero".to_string());
         }
 
-        if !self.fee_estimation.fallback_sat_per_vb.is_finite()
-            || self.fee_estimation.fallback_sat_per_vb <= 0.0
-            || self.fee_estimation.fallback_sat_per_vb.ceil() > f64::from(u32::MAX)
+        if self
+            .fee_estimation
+            .fallback_sat_per_vb
+            .is_some_and(|fallback| {
+                !fallback.is_finite() || fallback <= 0.0 || fallback.ceil() > f64::from(u32::MAX)
+            })
         {
             return Err(
                 "BDK batch_config.fee_estimation.fallback_sat_per_vb must be finite, greater than zero, and fit in u32 after rounding"

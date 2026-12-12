@@ -169,7 +169,7 @@ impl Bdk {
 
         if let Ok(fallback_sat_per_vb) = env::var(BDK_FEE_FALLBACK_SAT_PER_VB_ENV_VAR) {
             if let Ok(fallback_sat_per_vb) = fallback_sat_per_vb.parse::<f64>() {
-                self.batch_config.fee_fallback_sat_per_vb = fallback_sat_per_vb;
+                self.batch_config.fee_fallback_sat_per_vb = Some(fallback_sat_per_vb);
             }
         }
 

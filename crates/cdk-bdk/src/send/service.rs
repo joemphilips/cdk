@@ -390,17 +390,16 @@ impl CdkBdk {
             recipients.push((address, intent.amount));
         }
 
-        let sat_per_vb = self
-            .estimate_fee_rate_sat_per_vb(highest_tier)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    tier = ?highest_tier,
-                    error = %e,
-                    "Batch fee-rate estimation failed, using configured fallback"
-                );
-                self.batch_config.fee_estimation.fallback_sat_per_vb
-            });
+        // Without a fee estimate or a fallback rate, fail the intents: their
+        // melts fail and the mint releases the proofs. No transaction exists.
+        let sat_per_vb = match self.fee_rate_or_fallback(highest_tier).await {
+            Ok(sat_per_vb) => sat_per_vb,
+            Err(e) => {
+                let reason = e.to_string();
+                self.fail_send_intents(&intents, &reason).await;
+                return Err(e);
+            }
+        };
 
         let fee_rate = match fee_rate_from_sat_per_vb(sat_per_vb) {
             Ok(fee_rate) => fee_rate,

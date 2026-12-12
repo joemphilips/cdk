@@ -241,17 +241,7 @@ impl CdkBdk {
         amount_sat: u64,
         tier: PaymentTier,
     ) -> Result<QuoteFeeEstimate, Error> {
-        let sat_per_vb = self
-            .estimate_fee_rate_sat_per_vb(tier)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    tier = ?tier,
-                    error = %e,
-                    "Fee-rate estimation failed, using configured fallback"
-                );
-                self.batch_config.fee_estimation.fallback_sat_per_vb
-            });
+        let sat_per_vb = self.fee_rate_or_fallback(tier).await?;
 
         let fee_rate = fee_rate_from_sat_per_vb(sat_per_vb)?;
         let recipient_script = bdk_wallet::bitcoin::Address::from_str(address)
@@ -345,6 +335,26 @@ impl CdkBdk {
             sampled_utxo_count,
             path,
         })
+    }
+
+    /// The fee rate of a tier from the chain source, or the configured
+    /// fallback rate when the source fails. Without a fallback rate, the
+    /// error returns: the backend does not guess a fee rate.
+    pub(crate) async fn fee_rate_or_fallback(&self, tier: PaymentTier) -> Result<f64, Error> {
+        match self.estimate_fee_rate_sat_per_vb(tier).await {
+            Ok(rate) => Ok(rate),
+            Err(e) => {
+                let Some(fallback) = self.batch_config.fee_estimation.fallback_sat_per_vb else {
+                    return Err(e);
+                };
+                tracing::warn!(
+                    tier = ?tier,
+                    error = %e,
+                    "Fee-rate estimation failed, using configured fallback"
+                );
+                Ok(fallback)
+            }
+        }
     }
 
     /// Estimate the fee rate in satoshis per virtual byte for a given tier.

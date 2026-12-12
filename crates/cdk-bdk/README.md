@@ -78,8 +78,8 @@ Fee rates are estimated per-tier from the configured chain source:
 
 Rates are cached with a configurable TTL (default 60 seconds). On
 estimation failure, the configured fallback sat/vB value is used and a
-warning is logged -- `get_payment_quote` does not fail due to transient
-estimation outages.
+warning is logged. Without a fallback value (the default), the melt quote
+and the batch build fail: the backend does not guess a fee rate.
 
 ## Sync
 

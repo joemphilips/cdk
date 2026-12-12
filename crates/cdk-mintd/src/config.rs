@@ -343,9 +343,11 @@ pub struct BatchConfig {
     /// Fee tiers exposed in melt quotes. Order determines fee_index values.
     #[serde(default = "default_bdk_fee_options")]
     pub fee_options: Vec<String>,
-    /// Quote-time fallback fee rate used when chain estimation fails, in sat/vB.
-    #[serde(default = "default_bdk_fee_fallback_sat_per_vb")]
-    pub fee_fallback_sat_per_vb: f64,
+    /// Fee rate used when chain estimation fails, in sat/vB. Without it, a
+    /// melt quote and a batch build fail when the chain source gives no
+    /// estimate.
+    #[serde(default)]
+    pub fee_fallback_sat_per_vb: Option<f64>,
     /// Fee-rate cache TTL, in seconds.
     #[serde(default = "default_bdk_fee_cache_ttl_secs")]
     pub fee_cache_ttl_secs: u64,
@@ -370,7 +372,7 @@ impl Default for BatchConfig {
             standard_deadline_secs: None,
             economy_deadline_secs: None,
             fee_options: default_bdk_fee_options(),
-            fee_fallback_sat_per_vb: default_bdk_fee_fallback_sat_per_vb(),
+            fee_fallback_sat_per_vb: None,
             fee_cache_ttl_secs: default_bdk_fee_cache_ttl_secs(),
             quote_max_input_count: default_bdk_quote_max_input_count(),
             quote_fixed_safety_sat: default_bdk_quote_fixed_safety_sat(),
@@ -595,11 +597,6 @@ fn validate_bdk_fee_options(fee_options: &[String]) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
 
     cdk_bdk::types::validate_fee_options(&tiers)
-}
-
-#[cfg(feature = "bdk")]
-fn default_bdk_fee_fallback_sat_per_vb() -> f64 {
-    2.0
 }
 
 #[cfg(feature = "bdk")]
@@ -2294,6 +2291,20 @@ min_send_amount_sat = 1200
             Bdk::default().batch_config.fee_options,
             vec!["immediate".to_string()]
         );
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn test_bdk_fee_fallback_is_unset_unless_configured() {
+        let default: cdk_bdk::BatchConfig = Bdk::default().batch_config.into();
+        assert_eq!(default.fee_estimation.fallback_sat_per_vb, None);
+
+        let configured: cdk_bdk::BatchConfig = BatchConfig {
+            fee_fallback_sat_per_vb: Some(2.5),
+            ..BatchConfig::default()
+        }
+        .into();
+        assert_eq!(configured.fee_estimation.fallback_sat_per_vb, Some(2.5));
     }
 
     #[cfg(feature = "bdk")]
