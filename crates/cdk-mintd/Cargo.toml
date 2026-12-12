@@ -32,7 +32,7 @@ conditional-tokens = [
     "cdk-sqlite?/conditional-tokens",
 ]
 redis = ["cdk-axum/redis"]
-prometheus = ["cdk/prometheus", "dep:cdk-prometheus", "cdk-sqlite?/prometheus", "cdk-axum/prometheus"]
+prometheus = ["cdk/prometheus", "dep:cdk-prometheus", "cdk-sqlite?/prometheus", "cdk-axum/prometheus", "cdk-bdk?/prometheus"]
 info-page = ["cdk-axum/info-page"]
 
 [dependencies]

@@ -1365,6 +1365,7 @@ dependencies = [
  "bdk_esplora",
  "bdk_wallet 3.2.0",
  "cdk-common",
+ "cdk-prometheus",
  "cdk-sqlite",
  "futures",
  "serde",

@@ -6,6 +6,7 @@ use bdk_wallet::bitcoin::Address;
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::KeychainKind;
 
+use crate::send::payment_intent::record::SendIntentState;
 use crate::{CdkBdk, Error};
 
 /// BDK wallet balance split by confirmation status.
@@ -27,6 +28,22 @@ pub struct WalletBalance {
     pub trusted_spendable_sat: u64,
     /// Total wallet balance in satoshis.
     pub total_sat: u64,
+}
+
+/// Wallet values for the liability signal, in satoshis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalletGauges {
+    /// Confirmed, spendable balance.
+    pub confirmed_sat: u64,
+    /// Unconfirmed wallet-created outputs.
+    pub trusted_pending_sat: u64,
+    /// Amount plus allocated fee of each broadcast send that is not final.
+    ///
+    /// The broadcast lowers the wallet balance at once. The melt becomes
+    /// paid only at the confirmation, so this amount is still held.
+    pub pending_send_sat: u64,
+    /// Number of tracked receive addresses.
+    pub tracked_addresses: u64,
 }
 
 /// A transaction relevant to the BDK wallet.
@@ -147,6 +164,54 @@ impl CdkBdk {
             immature_sat: balance.immature.to_sat(),
             trusted_spendable_sat: balance.trusted_spendable().to_sat(),
             total_sat: balance.total().to_sat(),
+        }
+    }
+
+    /// Returns the wallet values for the liability signal.
+    pub async fn wallet_gauges(&self) -> Result<WalletGauges, Error> {
+        let balance = self.wallet_balance().await;
+        let pending_send_sat = self
+            .storage
+            .get_all_send_intents()
+            .await?
+            .iter()
+            .filter_map(|intent| match intent.state {
+                SendIntentState::AwaitingConfirmation {
+                    fee_contribution_sat,
+                    ..
+                } => Some(intent.amount_sat.saturating_add(fee_contribution_sat)),
+                _ => None,
+            })
+            .fold(0_u64, u64::saturating_add);
+        let tracked_addresses =
+            u64::try_from(self.storage.get_tracked_receive_addresses().await?.len())
+                .unwrap_or(u64::MAX);
+
+        Ok(WalletGauges {
+            confirmed_sat: balance.confirmed_sat,
+            trusted_pending_sat: balance.trusted_pending_sat,
+            pending_send_sat,
+            tracked_addresses,
+        })
+    }
+
+    /// Exports the wallet values to the prometheus page.
+    ///
+    /// When a value cannot be read, the export removes all of them. A stale
+    /// or a 0 value would hide the failure.
+    #[cfg(feature = "prometheus")]
+    pub(crate) async fn export_wallet_gauges(&self) {
+        match self.wallet_gauges().await {
+            Ok(gauges) => cdk_prometheus::METRICS.set_bdk_wallet(
+                gauges.confirmed_sat,
+                gauges.trusted_pending_sat,
+                gauges.pending_send_sat,
+                gauges.tracked_addresses,
+            ),
+            Err(err) => {
+                cdk_prometheus::METRICS.clear_bdk_wallet();
+                tracing::warn!("Could not read the on-chain wallet gauges: {}", err);
+            }
         }
     }
 

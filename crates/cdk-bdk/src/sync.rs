@@ -54,6 +54,8 @@ impl CdkBdk {
                 "rebroadcast_stuck_batches failed during reconciliation: {e}"
             );
         }
+        #[cfg(feature = "prometheus")]
+        self.export_wallet_gauges().await;
     }
 
     pub(crate) async fn sync_wallet(&self, cancel_token: CancellationToken) -> Result<(), Error> {

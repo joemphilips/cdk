@@ -83,6 +83,11 @@ pub struct CdkMetrics {
 
     // Solvency metrics
     mint_liabilities: IntGaugeVec,
+
+    // On-chain wallet metrics
+    bdk_wallet_balance: IntGaugeVec,
+    bdk_pending_send: IntGaugeVec,
+    bdk_tracked_addresses: IntGaugeVec,
 }
 
 impl CdkMetrics {
@@ -123,6 +128,9 @@ impl CdkMetrics {
         )?;
         registry.register(Box::new(mint_liabilities.clone()))?;
 
+        let (bdk_wallet_balance, bdk_pending_send, bdk_tracked_addresses) =
+            Self::create_bdk_metrics(&registry)?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -140,7 +148,50 @@ impl CdkMetrics {
             mint_in_flight_requests,
             mint_operation_duration,
             mint_liabilities,
+            bdk_wallet_balance,
+            bdk_pending_send,
+            bdk_tracked_addresses,
         })
+    }
+
+    /// Create and register the on-chain wallet metrics.
+    ///
+    /// A gauge vector has no value until it is set. A reader can then tell a
+    /// missing value from 0.
+    ///
+    /// # Errors
+    /// Returns an error if any of the metrics cannot be created or registered
+    fn create_bdk_metrics(
+        registry: &Registry,
+    ) -> crate::Result<(IntGaugeVec, IntGaugeVec, IntGaugeVec)> {
+        let bdk_wallet_balance = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "cdk_bdk_wallet_balance_sat",
+                "On-chain wallet balance of each kind, in sat",
+            ),
+            &["kind"],
+        )?;
+        registry.register(Box::new(bdk_wallet_balance.clone()))?;
+
+        let bdk_pending_send = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "cdk_bdk_pending_send_sat",
+                "Amount plus allocated fee of the broadcast sends that are not final, in sat",
+            ),
+            &[],
+        )?;
+        registry.register(Box::new(bdk_pending_send.clone()))?;
+
+        let bdk_tracked_addresses = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "cdk_bdk_tracked_addresses",
+                "Number of receive addresses that the on-chain wallet tracks",
+            ),
+            &[],
+        )?;
+        registry.register(Box::new(bdk_tracked_addresses.clone()))?;
+
+        Ok((bdk_wallet_balance, bdk_pending_send, bdk_tracked_addresses))
     }
 
     /// Create and register HTTP metrics
@@ -335,6 +386,36 @@ impl CdkMetrics {
             .set(i64::try_from(amount).unwrap_or(i64::MAX));
     }
 
+    /// Set the on-chain wallet values. A value above `i64::MAX` is capped.
+    pub fn set_bdk_wallet(
+        &self,
+        confirmed_sat: u64,
+        trusted_pending_sat: u64,
+        pending_send_sat: u64,
+        tracked_addresses: u64,
+    ) {
+        let capped = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.bdk_wallet_balance
+            .with_label_values(&["confirmed"])
+            .set(capped(confirmed_sat));
+        self.bdk_wallet_balance
+            .with_label_values(&["trusted_pending"])
+            .set(capped(trusted_pending_sat));
+        self.bdk_pending_send
+            .with_label_values::<&str>(&[])
+            .set(capped(pending_send_sat));
+        self.bdk_tracked_addresses
+            .with_label_values::<&str>(&[])
+            .set(capped(tracked_addresses));
+    }
+
+    /// Remove every on-chain wallet value, so that a reader sees no current value.
+    pub fn clear_bdk_wallet(&self) {
+        self.bdk_wallet_balance.reset();
+        self.bdk_pending_send.reset();
+        self.bdk_tracked_addresses.reset();
+    }
+
     /// Get the metrics registry
     #[must_use]
     pub fn registry(&self) -> Arc<Registry> {
@@ -470,7 +551,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
 
-    use super::{MintMetricGuard, METRICS};
+    use super::{CdkMetrics, MintMetricGuard, METRICS};
 
     static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -603,5 +684,58 @@ mod tests {
         assert_eq!(payments.get(), payments_before + 1);
         assert_eq!(amount.get_sample_count(), amount_count_before + 1);
         assert_eq!(fee.get_sample_count(), fee_count_before + 1);
+    }
+
+    /// The exported on-chain wallet samples: (name, kind label, value).
+    fn bdk_samples(metrics: &CdkMetrics) -> Vec<(String, String, i64)> {
+        let mut samples = Vec::new();
+        for family in metrics.registry().gather() {
+            if !family.name().starts_with("cdk_bdk_") {
+                continue;
+            }
+            for metric in family.get_metric() {
+                let kind = metric
+                    .get_label()
+                    .iter()
+                    .map(|label| label.value().to_string())
+                    .collect();
+                samples.push((
+                    family.name().to_string(),
+                    kind,
+                    metric.get_gauge().value() as i64,
+                ));
+            }
+        }
+        samples.sort();
+        samples
+    }
+
+    #[test]
+    fn bdk_wallet_gauges_are_missing_until_set_and_after_clear() {
+        let metrics = CdkMetrics::new().expect("metrics");
+        assert!(bdk_samples(&metrics).is_empty());
+
+        metrics.set_bdk_wallet(1_000, 200, 30, 4);
+        assert_eq!(
+            bdk_samples(&metrics),
+            vec![
+                ("cdk_bdk_pending_send_sat".to_string(), String::new(), 30),
+                ("cdk_bdk_tracked_addresses".to_string(), String::new(), 4),
+                (
+                    "cdk_bdk_wallet_balance_sat".to_string(),
+                    "confirmed".to_string(),
+                    1_000
+                ),
+                (
+                    "cdk_bdk_wallet_balance_sat".to_string(),
+                    "trusted_pending".to_string(),
+                    200
+                ),
+            ]
+        );
+
+        // A missing value must not read as 0.
+        metrics.clear_bdk_wallet();
+        assert!(bdk_samples(&metrics).is_empty());
     }
 }

@@ -15,6 +15,7 @@ default = ["bitcoin-rpc", "electrum", "esplora"]
 bitcoin-rpc = ["dep:bdk_bitcoind_rpc"]
 electrum = ["dep:bdk_electrum"]
 esplora = ["dep:bdk_esplora"]
+prometheus = ["dep:cdk-prometheus"]
 
 [dependencies]
 async-trait.workspace = true
@@ -23,6 +24,7 @@ bdk_bitcoind_rpc = { version = "0.22.0", default-features = false, optional = tr
 bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls-ring"], optional = true }
 bdk_esplora = { version = "0.22.1", default-features = false, features = ["async-https-rustls", "tokio"], optional = true }
 cdk-common = { workspace = true, features = ["mint"] }
+cdk-prometheus = { workspace = true, optional = true }
 futures.workspace = true
 tokio.workspace = true 
 tokio-util.workspace = true

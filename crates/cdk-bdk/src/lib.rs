@@ -58,7 +58,7 @@ pub(crate) mod util;
 pub mod wallet_info;
 
 pub use crate::wallet_info::{
-    WalletAddress, WalletBalance, WalletKeychain, WalletPage, WalletTransaction,
+    WalletAddress, WalletBalance, WalletGauges, WalletKeychain, WalletPage, WalletTransaction,
     WalletTransactionInput, WalletTransactionOutput,
 };
 
@@ -1582,6 +1582,176 @@ mod tests {
             .expect("list empty transaction page");
         assert_eq!(empty_page.total, 1);
         assert!(empty_page.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wallet_gauges_count_tracked_addresses_and_unfinished_sends() {
+        use bdk_wallet::bitcoin::hash_types::TxMerkleNode;
+        use bdk_wallet::bitcoin::{block, Block, CompactTarget};
+
+        use crate::send::payment_intent::record::{SendIntentRecord, SendIntentState};
+
+        let (backend, _tmp) = build_test_instance_with_tempdir(1).await;
+        // An unconfirmed deposit from outside: neither confirmed nor trusted.
+        fund_backend_wallet(&backend, 42_000).await;
+        {
+            let mut wallet_with_db = backend.wallet_with_db.lock().await;
+            let wallet = &mut wallet_with_db.wallet;
+            let output = |value_sat, keychain, vout| {
+                (
+                    TxIn {
+                        previous_output: OutPoint::new(Txid::all_zeros(), vout),
+                        script_sig: Default::default(),
+                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                        witness: Witness::new(),
+                    },
+                    value_sat,
+                    keychain,
+                )
+            };
+            let [confirmed, change] = [
+                output(50_000, KeychainKind::External, 10),
+                output(7_000, KeychainKind::Internal, 11),
+            ]
+            .map(|(input, value_sat, keychain)| Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![input],
+                output: vec![TxOut {
+                    value: bdk_wallet::bitcoin::Amount::from_sat(value_sat),
+                    script_pubkey: wallet.reveal_next_address(keychain).address.script_pubkey(),
+                }],
+            });
+            // An unconfirmed output to a change address is trusted.
+            wallet.apply_unconfirmed_txs([(change, 0)]);
+            let tip = wallet.latest_checkpoint();
+            let block = Block {
+                header: block::Header {
+                    version: block::Version::TWO,
+                    prev_blockhash: tip.hash(),
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 0,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 0,
+                },
+                txdata: vec![confirmed],
+            };
+            wallet
+                .apply_block(&block, tip.height() + 1)
+                .expect("confirm the deposit");
+            wallet_with_db.persist().expect("persist funded wallet");
+        }
+        for (address, quote_id) in [("bcrt1qtrackeda", "quote-a"), ("bcrt1qtrackedb", "quote-b")] {
+            backend
+                .storage
+                .track_receive_address(address, quote_id)
+                .await
+                .expect("track receive address");
+        }
+        let intent = |amount_sat, state| SendIntentRecord {
+            intent_id: Uuid::new_v4(),
+            quote_id: Uuid::new_v4().to_string(),
+            address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+            amount_sat,
+            max_fee_amount_sat: 2_000,
+            tier: PaymentTier::Immediate,
+            metadata: PaymentMetadata::default(),
+            state,
+        };
+        // Only a broadcast send that is not final counts, with its fee.
+        for record in [
+            intent(1_000, SendIntentState::Pending { created_at: 1 }),
+            intent(
+                2_000,
+                SendIntentState::Batched {
+                    batch_id: Uuid::new_v4(),
+                    created_at: 1,
+                },
+            ),
+            intent(
+                75_000,
+                SendIntentState::AwaitingConfirmation {
+                    batch_id: Uuid::new_v4(),
+                    txid: "abc".to_string(),
+                    outpoint: "abc:0".to_string(),
+                    fee_contribution_sat: 300,
+                    created_at: 1,
+                },
+            ),
+            intent(
+                5_000,
+                SendIntentState::Failed {
+                    reason: "test".to_string(),
+                    created_at: 1,
+                    failed_at: 2,
+                },
+            ),
+        ] {
+            backend
+                .storage
+                .create_send_intent_if_absent(&record)
+                .await
+                .expect("store send intent");
+        }
+
+        assert_eq!(
+            backend.wallet_gauges().await.expect("wallet gauges"),
+            WalletGauges {
+                confirmed_sat: 50_000,
+                trusted_pending_sat: 7_000,
+                pending_send_sat: 75_300,
+                tracked_addresses: 2,
+            }
+        );
+    }
+
+    #[cfg(feature = "prometheus")]
+    #[tokio::test]
+    async fn reconciliation_exports_the_wallet_gauges() {
+        let (backend, _tmp) = build_test_instance_with_tempdir(1).await;
+        backend
+            .storage
+            .track_receive_address("bcrt1qexported", "quote-exported")
+            .await
+            .expect("track receive address");
+
+        backend.run_reconciliation().await;
+
+        let mut samples = Vec::new();
+        for family in cdk_prometheus::METRICS.registry().gather() {
+            if family.name().starts_with("cdk_bdk_") {
+                for metric in family.get_metric() {
+                    let labels: Vec<_> = metric
+                        .get_label()
+                        .iter()
+                        .map(|label| label.value().to_string())
+                        .collect();
+                    samples.push((
+                        family.name().to_string(),
+                        labels.join(","),
+                        metric.get_gauge().value() as i64,
+                    ));
+                }
+            }
+        }
+        samples.sort();
+        assert_eq!(
+            samples,
+            vec![
+                ("cdk_bdk_pending_send_sat".to_string(), String::new(), 0),
+                ("cdk_bdk_tracked_addresses".to_string(), String::new(), 1),
+                (
+                    "cdk_bdk_wallet_balance_sat".to_string(),
+                    "confirmed".to_string(),
+                    0
+                ),
+                (
+                    "cdk_bdk_wallet_balance_sat".to_string(),
+                    "trusted_pending".to_string(),
+                    0
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
