@@ -3022,7 +3022,7 @@ fn load_database_bootstrap_settings() -> Result<config::Settings> {
             DatabaseEngine::from_str(&database).map_err(anyhow::Error::msg)?;
     }
     if settings.database.engine == DatabaseEngine::Postgres {
-        settings.database.postgres = Some(config::PostgresConfig::default().from_env());
+        settings.database.postgres = Some(config::PostgresConfig::default().try_from_env()?);
     } else {
         settings.database.postgres = None;
     }
@@ -3905,6 +3905,36 @@ engine = "sqlite"
         assert_eq!(settings.database.engine, DatabaseEngine::Sqlite);
         assert!(settings.database.postgres.is_none());
         clear_mintd_env();
+    }
+
+    #[test]
+    fn postgres_bootstrap_plain_url_takes_precedence() {
+        let _lock = test_utils::env_lock();
+        clear_mintd_env();
+        let url = "postgres://user:password@localhost/mint";
+        env::set_var(env_vars::DATABASE_ENV_VAR, "postgres");
+        env::set_var(env_vars::ENV_POSTGRES_URL, url);
+        env::set_var(env_vars::DATABASE_URL_ENV_VAR, "file:ignored");
+        let settings = load_database_bootstrap_settings().expect("plain URL");
+        assert_eq!(settings.database.postgres.expect("postgres").url, url);
+        clear_mintd_env();
+    }
+
+    #[test]
+    fn postgres_bootstrap_rejects_missing_and_empty_files() {
+        let path = test_utils::unique_temp_path("postgres_url");
+        let name = env_vars::DATABASE_URL_ENV_VAR;
+        for contents in [None, Some(b"".as_slice()), Some(b"\n"), Some(b"canary\xff")] {
+            if let Some(contents) = contents {
+                fs::write(&path, contents).expect("write URL file");
+            }
+            let mut url = format!("file:{}", path.display());
+            let error = env_vars::resolve_postgres_url(name, &mut url).expect_err("bad file");
+            let message = error.to_string();
+            assert!(message.contains(name) && message.contains(&path.display().to_string()));
+            assert!(!message.contains("canary"));
+        }
+        fs::remove_file(path).expect("remove URL file");
     }
 
     #[test]

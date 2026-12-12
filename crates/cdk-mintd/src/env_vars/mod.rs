@@ -89,7 +89,7 @@ impl Settings {
                     .postgres
                     .clone()
                     .unwrap_or_default()
-                    .from_env(),
+                    .try_from_env()?,
             );
         }
 

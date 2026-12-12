@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::config::{Database, DatabaseEngine, Settings};
 use crate::config_store::{ConfigEnvelope, ConfigRepository, ConfigStoreError, DocumentState};
+use crate::env_vars::{resolve_postgres_url, DATABASE_URL_ENV_VAR, ENV_POSTGRES_URL};
 use crate::secret::{SecretRef, SecretRefError, SecretResolveError};
 use crate::{BdkWalletPolicy, MintInitializationMode};
 
@@ -879,7 +880,14 @@ fn resolve_secrets(settings: &mut Settings) -> Result<(), ConfigurationServiceEr
     }
 
     if let Some(postgres) = settings.database.postgres.as_mut() {
+        let source = [ENV_POSTGRES_URL, DATABASE_URL_ENV_VAR]
+            .into_iter()
+            .find(|name| postgres.url.strip_prefix("env:") == Some(*name));
         resolve_secret(&mut postgres.url, "database.postgres.url")?;
+        if let Some(name) = source {
+            resolve_postgres_url(name, &mut postgres.url)
+                .map_err(|err| ConfigurationServiceError::Validation(err.to_string()))?;
+        }
     }
     if let Some(postgres) = settings
         .auth_database
@@ -1436,6 +1444,34 @@ cluster_nodes = ["redis://operator:plaintext-secret@localhost"]
             ),
             "info.http_cache.cluster_nodes",
         );
+    }
+
+    #[cfg(feature = "fakewallet")]
+    #[test]
+    fn postgres_bootstrap_file_matches_stored_config() {
+        use std::{env, fs};
+
+        let _lock = crate::test_utils::env_lock();
+        let path = crate::test_utils::unique_temp_path("postgres_url");
+        let reference = format!("file:{}", path.display());
+        let url = "postgres://user:password@localhost/mint";
+        fs::write(&path, format!("{url}\r\n")).expect("write URL");
+        env::set_var(crate::env_vars::DATABASE_ENV_VAR, "postgres");
+        for name in [ENV_POSTGRES_URL, DATABASE_URL_ENV_VAR] {
+            env::set_var(name, &reference);
+            let bootstrap = crate::load_database_bootstrap_settings().expect("bootstrap");
+            let section = format!("[database.postgres]\nurl = \"env:{name}\"");
+            let document = remote_signatory_document("", &section).replace("sqlite", "postgres");
+            let resolved = ConfigurationService::validate_document(&document).expect("document");
+            let configured = &resolved.settings.database;
+            assert!(same_primary_database(configured, &bootstrap.database));
+            assert_eq!(bootstrap.database.postgres.expect("postgres").url, url);
+            assert_eq!(resolved.document, document);
+            assert_eq!(env::var(name).expect("variable"), reference);
+            env::remove_var(name);
+        }
+        env::remove_var(crate::env_vars::DATABASE_ENV_VAR);
+        fs::remove_file(path).expect("remove URL");
     }
 
     #[cfg(feature = "fakewallet")]
