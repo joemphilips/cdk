@@ -103,25 +103,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "bdk")]
-    #[test]
-    fn bdk_adds_its_configured_route_unit() {
-        use crate::config::Onchain;
-
-        let onchain_only = |unit| Settings {
-            onchain: Some(Onchain {
-                onchain_backend: OnchainBackend::Bdk,
-                unit: Some(unit),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            configured_units(&onchain_only(CurrencyUnit::Msat)).unwrap(),
-            HashSet::from([CurrencyUnit::Msat])
-        );
-    }
-
     #[test]
     fn auth_is_not_a_payment_rail() {
         let settings = Settings {

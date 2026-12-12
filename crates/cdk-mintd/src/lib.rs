@@ -4737,6 +4737,11 @@ backend = "fakewallet"
         .await
         .expect("configure BDK backend in msat");
 
+        // The mint gets keysets only for the route unit.
+        assert_eq!(
+            monetary_units::configured_units(&settings).expect("configured units"),
+            std::collections::HashSet::from([CurrencyUnit::Msat])
+        );
         let mint_info = builder.current_mint_info();
         let onchain = PaymentMethod::Known(KnownMethod::Onchain);
         let mint_routes: Vec<_> = mint_info
@@ -4759,6 +4764,7 @@ backend = "fakewallet"
             .filter(|route| route.method == onchain)
             .map(|route| (route.unit.clone(), route.min_amount))
             .collect();
+        // The configured 10,000 sat is above the backend minimum of 546 sat.
         assert_eq!(
             melt_routes,
             vec![(CurrencyUnit::Msat, Some(10_000_000.into()))]
@@ -5532,44 +5538,6 @@ onchain_backend = "fakewallet"
         assert_eq!(onchain.max_mint, 500_000.into());
         assert_eq!(onchain.min_melt, 1.into());
         assert_eq!(onchain.max_melt, 500_000.into());
-    }
-
-    #[cfg(feature = "bdk")]
-    #[test]
-    fn test_load_settings_reads_the_onchain_route_unit() {
-        let _env_lock = crate::test_utils::env_lock();
-        clear_mintd_env();
-
-        let settings = load_settings_from_toml(
-            "cdk_mintd_onchain_route_unit",
-            &format!(
-                r#"
-[info]
-mnemonic = "{TEST_MNEMONIC}"
-
-[database]
-engine = "sqlite"
-
-[onchain]
-onchain_backend = "bdk"
-unit = "msat"
-min_mint = 20000000
-max_mint = 5000000000
-
-[limits]
-max_unpaid_onchain_mint_quotes = 100
-
-[bdk]
-network = "regtest"
-mnemonic = "{TEST_MNEMONIC}"
-"#
-            ),
-        )
-        .expect("on-chain config with an msat route");
-
-        let onchain = settings.onchain.expect("on-chain config should be present");
-        assert_eq!(onchain.unit, Some(CurrencyUnit::Msat));
-        assert_eq!(onchain.min_mint, 20_000_000.into());
     }
 
     #[cfg(feature = "fakewallet")]

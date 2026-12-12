@@ -2004,51 +2004,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_payment_processor_onchain_keeps_higher_configured_msat_minimum() {
-        let localstore = Arc::new(memory::empty().await.unwrap());
-        let mut builder = MintBuilder::new(localstore);
-
-        let settings = SettingsResponse {
-            unit: "sat".to_string(),
-            bolt11: None,
-            bolt12: None,
-            onchain: Some(OnchainSettings {
-                confirmations: 3,
-                min_receive_amount_sat: 1_000,
-                min_send_amount_sat: 546,
-            }),
-            custom: HashMap::new(),
-        };
-        // 20,000 sat and 10,000 sat in the msat route unit.
-        let limits = MintMeltLimits {
-            mint_min: Amount::from(20_000_000),
-            mint_max: Amount::from(5_000_000_000),
-            melt_min: Amount::from(10_000_000),
-            melt_max: Amount::from(5_000_000_000),
-        };
-
-        builder
-            .add_payment_processor(
-                CurrencyUnit::Msat,
-                PaymentMethod::Known(KnownMethod::Onchain),
-                limits,
-                Arc::new(MockPaymentProcessor { settings }),
-            )
-            .await
-            .unwrap();
-
-        let mint_info = builder.current_mint_info();
-        assert_eq!(
-            mint_info.nuts.nut04.methods[0].min_amount,
-            Some(Amount::from(20_000_000))
-        );
-        assert_eq!(
-            mint_info.nuts.nut05.methods[0].min_amount,
-            Some(Amount::from(10_000_000))
-        );
-    }
-
-    #[tokio::test]
     async fn test_add_multiple_payment_processors() {
         let localstore = Arc::new(memory::empty().await.unwrap());
         let mut builder = MintBuilder::new(localstore);
