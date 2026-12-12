@@ -2498,11 +2498,23 @@ mod tests {
         )
         .await
         .expect("store send intent");
+        let mut events = backend.payment_sender.subscribe();
 
         let err = backend
             .process_ready_intents()
             .await
             .expect_err("a batch without a fee estimate must fail");
+
+        match events.try_recv() {
+            Ok(Event::PaymentFailed {
+                quote_id: failed_quote_id,
+                reason,
+            }) => {
+                assert_eq!(failed_quote_id, quote_id);
+                assert_eq!(reason, err.to_string());
+            }
+            other => panic!("expected a payment failed event, got {other:?}"),
+        }
 
         let intent = backend
             .storage

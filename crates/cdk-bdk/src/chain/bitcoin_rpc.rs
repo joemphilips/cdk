@@ -1400,6 +1400,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_without_a_fee_rate_gives_no_estimate() {
+        // A node with too few blocks answers with errors and no feerate.
+        let port = spawn_rpc_server_with_handler(
+            vec![json!({ "errors": ["Insufficient data or no feerate found"], "blocks": 2 })],
+            |request| assert_eq!(request["method"], "estimatesmartfee"),
+        );
+
+        let error = fetch_fee_rate_bitcoin_rpc(&rpc_config(port, None), 1)
+            .await
+            .expect_err("no fee rate is no estimate");
+
+        assert!(
+            matches!(error, Error::FeeEstimationUnavailable),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn rpc_broadcast_does_not_block_runtime() {
         let tx = genesis_block(Network::Regtest).txdata[0].clone();
         let expected_hex = serialize_hex(&tx);
