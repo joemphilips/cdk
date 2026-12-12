@@ -217,7 +217,7 @@ impl Mint {
                 .await?;
 
             // Each quote can store backend state before it expires (MS1).
-            self.check_unpaid_quote_cap().await?;
+            self.check_unpaid_quote_cap(&payment_method).await?;
 
             // Extract pubkey using the getter
             let pubkey = mint_quote_request.pubkey();
@@ -353,12 +353,23 @@ impl Mint {
                 })?;
 
             let now = unix_time();
+            // An on-chain address has no expiry of its own. The quote gets
+            // one, so that it leaves the unpaid on-chain cap. The address
+            // stays tracked: a payment after the expiry is still credited.
+            let onchain_expiry = self
+                .state_limits
+                .onchain_mint_quote_ttl_secs
+                .filter(|_| payment_method.is_onchain())
+                .map(|ttl| now.saturating_add(ttl));
             let quote = MintQuote::new(
                 Some(quote_id),
                 create_invoice_response.request.to_string(),
                 unit.clone(),
                 amount.map(|a| a.with_unit(unit.clone())),
-                create_invoice_response.expiry.unwrap_or(0),
+                create_invoice_response
+                    .expiry
+                    .or(onchain_expiry)
+                    .unwrap_or(0),
                 create_invoice_response.request_lookup_id.clone(),
                 pubkey,
                 Amount::new(0, unit.clone()),

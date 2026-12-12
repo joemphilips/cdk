@@ -10,7 +10,7 @@ use cashu::nut00::KnownMethod;
 use cashu::quote_id::QuoteId;
 use cashu::{Amount, BlindSignature, CurrencyUnit, Id, SecretKey};
 
-use crate::database::mint::{Database, DynMintDatabase, Error, KeysDatabase};
+use crate::database::mint::{Database, DynMintDatabase, Error, KeysDatabase, MintQuoteMethods};
 use crate::database::MintSignaturesDatabase;
 use crate::mint::{MeltPaymentRequest, MeltQuote, MintQuote, Operation};
 use crate::payment::PaymentIdentifier;
@@ -2209,8 +2209,14 @@ where
     // A quote without an expiry (a BOLT12 offer) is stored with expiry 0.
     let without_expiry = bolt11_mint_quote(0);
 
+    let mut live_onchain = bolt11_mint_quote(10_000);
+    live_onchain.payment_method = cashu::PaymentMethod::Known(KnownMethod::Onchain);
+
     let mut tx = Database::begin_transaction(&db).await.unwrap();
-    for quote in expired.iter().chain([&live, &without_expiry]) {
+    for quote in expired
+        .iter()
+        .chain([&live, &live_onchain, &without_expiry])
+    {
         tx.add_mint_quote(quote.clone()).await.unwrap();
     }
     let mut paid = tx.add_mint_quote(expired_paid.clone()).await.unwrap();
@@ -2219,14 +2225,25 @@ where
     tx.update_mint_quote(&mut paid).await.unwrap();
     tx.commit().await.unwrap();
 
-    assert_eq!(
-        db.count_unexpired_unpaid_mint_quotes(1000).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        db.count_unexpired_unpaid_mint_quotes(10_000).await.unwrap(),
-        0
-    );
+    // At 1000, one live quote of each method is unpaid; at 10_000, none.
+    let onchain = cashu::PaymentMethod::Known(KnownMethod::Onchain);
+    let bolt11 = cashu::PaymentMethod::Known(KnownMethod::Bolt11);
+    let mut counts = Vec::new();
+    for now in [1000, 10_000] {
+        for methods in [
+            MintQuoteMethods::Only(&onchain),
+            MintQuoteMethods::Except(&onchain),
+            MintQuoteMethods::Only(&bolt11),
+            MintQuoteMethods::Except(&bolt11),
+        ] {
+            counts.push(
+                db.count_unexpired_unpaid_mint_quotes(now, methods)
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    assert_eq!(counts, [1, 1, 1, 1, 0, 0, 0, 0]);
 
     // Expiry first, then id. Two quotes share the expiry 200.
     let mut order: Vec<(u64, String)> = expired
@@ -2255,7 +2272,7 @@ where
     // The read deletes nothing.
     for quote in expired
         .iter()
-        .chain([&expired_paid, &live, &without_expiry])
+        .chain([&expired_paid, &live, &live_onchain, &without_expiry])
     {
         assert!(db.get_mint_quote(&quote.id).await.unwrap().is_some());
     }

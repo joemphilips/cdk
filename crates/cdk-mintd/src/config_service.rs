@@ -2877,12 +2877,18 @@ max_pool_entries = 128
             budget("sat", 1200, 6000),
             budget("msat", 1_000_000, 5_000_000)
         );
-        let with =
-            |limits: &str| format!("{base}\n[limits]\nmax_unpaid_mint_quotes = 500\n{limits}");
+        let with = |limits: &str| {
+            format!(
+                "{base}\n[limits]\nmax_unpaid_mint_quotes = 500\n\
+                 max_unpaid_onchain_mint_quotes = 50\nonchain_mint_quote_ttl_secs = 3600\n{limits}"
+            )
+        };
 
         let valid = ConfigurationService::validate_document(&with(&both)).unwrap();
         let limits = crate::state_limits(&valid.settings).unwrap();
         assert_eq!(limits.max_unpaid_mint_quotes, Some(500));
+        assert_eq!(limits.max_unpaid_onchain_mint_quotes, Some(50));
+        assert_eq!(limits.onchain_mint_quote_ttl_secs, Some(3600));
         assert_eq!(
             limits.melt_budgets[&cdk::nuts::CurrencyUnit::Sat],
             cdk::mint::MeltBudget {
@@ -2890,10 +2896,14 @@ max_pool_entries = 128
                 per_day: 6000
             }
         );
+        // Without a [limits] table, an on-chain quote lives 24 h and no cap applies.
         let none = ConfigurationService::validate_document(&base).unwrap();
         assert_eq!(
             crate::state_limits(&none.settings).unwrap(),
-            cdk::mint::StateLimits::default()
+            cdk::mint::StateLimits {
+                onchain_mint_quote_ttl_secs: Some(86_400),
+                ..cdk::mint::StateLimits::default()
+            }
         );
 
         let cases = [
@@ -2916,6 +2926,20 @@ max_pool_entries = 128
             (
                 with(&both).replace("max_unpaid_mint_quotes = 500", "max_unpaid_mint_quotes = 0"),
                 "must be positive",
+            ),
+            (
+                with(&both).replace(
+                    "max_unpaid_onchain_mint_quotes = 50",
+                    "max_unpaid_onchain_mint_quotes = 0",
+                ),
+                "max_unpaid_onchain_mint_quotes must be positive",
+            ),
+            (
+                with(&both).replace(
+                    "onchain_mint_quote_ttl_secs = 3600",
+                    "onchain_mint_quote_ttl_secs = 0",
+                ),
+                "onchain_mint_quote_ttl_secs must be positive",
             ),
             (
                 with(&both).replace("max_unpaid_mint_quotes", "max_unpaid_quotes"),

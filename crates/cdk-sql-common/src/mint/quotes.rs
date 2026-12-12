@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use cdk_common::database::mint::{Acquired, LockedMeltQuotes};
+use cdk_common::database::mint::{Acquired, LockedMeltQuotes, MintQuoteMethods};
 use cdk_common::database::{
     self, ConversionError, Error, MintQuotesDatabase, MintQuotesTransaction,
 };
@@ -1459,20 +1459,29 @@ where
         .collect()
     }
 
-    async fn count_unexpired_unpaid_mint_quotes(&self, now: u64) -> Result<u64, Self::Err> {
+    async fn count_unexpired_unpaid_mint_quotes(
+        &self,
+        now: u64,
+        methods: MintQuoteMethods<'_>,
+    ) -> Result<u64, Self::Err> {
         let conn = self
             .pool
             .get()
             .await
             .map_err(|e| Error::Database(Box::new(e)))?;
-        let count = query(
+        let (method_filter, method) = match methods {
+            MintQuoteMethods::Only(method) => ("payment_method = :method", method),
+            MintQuoteMethods::Except(method) => ("payment_method <> :method", method),
+        };
+        let count = query(&format!(
             r#"
             SELECT CAST(COUNT(*) AS BIGINT)
             FROM mint_quote
-            WHERE expiry > :now AND amount_paid = 0
-            "#,
-        )?
+            WHERE expiry > :now AND amount_paid = 0 AND {method_filter}
+            "#
+        ))?
         .bind("now", now as i64)
+        .bind("method", method.to_string())
         .pluck(&*conn)
         .await?
         .map(|value| Ok::<u64, Error>(column_as_number!(value)))

@@ -16,8 +16,8 @@ use crate::mint::{
 #[cfg(feature = "conditional-tokens")]
 use crate::nuts::nut_ctf::settlement::{CanonicalHash, CtfSettlementResponse, OutputConflictState};
 use crate::nuts::{
-    BlindSignature, BlindedMessage, CurrencyUnit, Id, MeltQuoteState, Proof, Proofs, PublicKey,
-    State,
+    BlindSignature, BlindedMessage, CurrencyUnit, Id, MeltQuoteState, PaymentMethod, Proof, Proofs,
+    PublicKey, State,
 };
 use crate::payment::PaymentIdentifier;
 
@@ -478,8 +478,13 @@ pub trait QuotesDatabase {
         limit: u64,
     ) -> Result<Vec<MintMintQuote>, Self::Err>;
 
-    /// Count the mint quotes that received no payment and expire after `now`.
-    async fn count_unexpired_unpaid_mint_quotes(&self, now: u64) -> Result<u64, Self::Err>;
+    /// Count the mint quotes of `methods` that received no payment and
+    /// expire after `now`.
+    async fn count_unexpired_unpaid_mint_quotes(
+        &self,
+        now: u64,
+        methods: MintQuoteMethods<'_>,
+    ) -> Result<u64, Self::Err>;
 
     /// The melt outflow of `unit`: the amount plus the fee reserve of each
     /// pending or unknown melt quote, and of each melt quote paid at or after
@@ -591,6 +596,15 @@ pub trait SignaturesTransaction {
         &mut self,
         blinded_messages: &[PublicKey],
     ) -> Result<Vec<Option<BlindSignature>>, Self::Err>;
+}
+
+/// The payment methods of the mint quotes that a count includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintQuoteMethods<'a> {
+    /// Only the quotes of this method
+    Only(&'a PaymentMethod),
+    /// The quotes of every method except this one
+    Except(&'a PaymentMethod),
 }
 
 /// The issued and redeemed totals of one keyset, with the condition that it

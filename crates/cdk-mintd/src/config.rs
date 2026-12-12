@@ -1219,6 +1219,15 @@ pub struct Limits {
     /// gets 429. No cap without the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unpaid_mint_quotes: Option<u64>,
+    /// The largest number of unexpired unpaid on-chain mint quotes. A new
+    /// on-chain quote above it gets 429. `max_unpaid_mint_quotes` does not
+    /// count on-chain quotes. No cap without the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unpaid_onchain_mint_quotes: Option<u64>,
+    /// The lifetime of an on-chain mint quote, in seconds. The address of an
+    /// expired quote stays tracked, and a later payment to it is credited.
+    #[serde(default = "default_onchain_mint_quote_ttl_secs")]
+    pub onchain_mint_quote_ttl_secs: u64,
     /// Rolling melt outflow budget of each unit, keyed by the unit name. When
     /// the table is present, every configured unit needs a budget.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1232,9 +1241,15 @@ impl Default for Limits {
             max_outputs: 1000,
             max_outcomes_per_condition: default_max_outcomes_per_condition(),
             max_unpaid_mint_quotes: None,
+            max_unpaid_onchain_mint_quotes: None,
+            onchain_mint_quote_ttl_secs: default_onchain_mint_quote_ttl_secs(),
             melt_budget: std::collections::BTreeMap::new(),
         }
     }
+}
+
+fn default_onchain_mint_quote_ttl_secs() -> u64 {
+    24 * 60 * 60
 }
 
 /// Rolling melt outflow budget of one unit, in that unit

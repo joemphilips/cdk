@@ -1,8 +1,9 @@
 //! Bounds on request-created mint state and on value outflow.
 //!
-//! - Unpaid mint quotes: a global cap on unexpired unpaid quotes, and the
-//!   release of the payment backend state of expired unpaid quotes. The mint
-//!   keeps every quote row, so a client still reads an expired quote as UNPAID.
+//! - Unpaid mint quotes: a global cap on unexpired unpaid quotes, a separate
+//!   cap for on-chain quotes, and the release of the payment backend state of
+//!   expired unpaid BOLT11 quotes. The mint keeps every quote row, so a client
+//!   still reads an expired quote as UNPAID.
 //! - Melt outflow: a rolling budget per hour and per day for each unit.
 //! - Liabilities: the outstanding ecash of each unit, for a solvency signal.
 //! - Settlement refusal records (output conflicts and cutoff rejections): a
@@ -16,10 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cdk_common::common::PaymentProcessorKey;
-use cdk_common::database::mint::KeysetTotals;
+use cdk_common::database::mint::{KeysetTotals, MintQuoteMethods};
 use cdk_common::mint::MintQuote;
+use cdk_common::nut00::KnownMethod;
 use cdk_common::quote_id::QuoteId;
 use cdk_common::util::unix_time;
+use cdk_common::PaymentMethod;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -147,8 +150,16 @@ pub struct MeltBudget {
 /// except the caps of settlement refusal records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateLimits {
-    /// The largest number of unexpired unpaid mint quotes
+    /// The largest number of unexpired unpaid mint quotes of the methods other
+    /// than on-chain
     pub max_unpaid_mint_quotes: Option<u64>,
+    /// The largest number of unexpired unpaid on-chain mint quotes
+    pub max_unpaid_onchain_mint_quotes: Option<u64>,
+    /// The lifetime of an on-chain mint quote, in seconds. Without it, an
+    /// on-chain quote does not expire, and the on-chain cap counts none. The
+    /// address of an expired quote stays tracked: a later payment to it is
+    /// credited.
+    pub onchain_mint_quote_ttl_secs: Option<u64>,
     /// The melt outflow budget of each unit. When it is not empty, a melt in
     /// a unit without a budget is refused.
     pub melt_budgets: HashMap<CurrencyUnit, MeltBudget>,
@@ -167,6 +178,8 @@ impl Default for StateLimits {
     fn default() -> Self {
         Self {
             max_unpaid_mint_quotes: None,
+            max_unpaid_onchain_mint_quotes: None,
+            onchain_mint_quote_ttl_secs: None,
             melt_budgets: HashMap::new(),
             max_output_conflict_records: MAX_OUTPUT_CONFLICT_RECORDS,
             max_cutoff_rejection_records: MAX_CUTOFF_REJECTION_RECORDS,
@@ -177,18 +190,33 @@ impl Default for StateLimits {
 impl Mint {
     /// Refuse a new mint quote when the mint holds its maximum of unpaid quotes.
     ///
+    /// On-chain quotes have their own cap, and the other cap does not count
+    /// them: an on-chain quote lives much longer than an invoice.
+    ///
     /// Concurrent requests can pass the count together, so the cap can be
     /// exceeded by the number of concurrent quote requests.
-    pub(super) async fn check_unpaid_quote_cap(&self) -> Result<(), Error> {
-        let Some(cap) = self.state_limits.max_unpaid_mint_quotes else {
+    pub(super) async fn check_unpaid_quote_cap(&self, method: &PaymentMethod) -> Result<(), Error> {
+        let onchain = PaymentMethod::Known(KnownMethod::Onchain);
+        let (cap, methods) = if method.is_onchain() {
+            (
+                self.state_limits.max_unpaid_onchain_mint_quotes,
+                MintQuoteMethods::Only(&onchain),
+            )
+        } else {
+            (
+                self.state_limits.max_unpaid_mint_quotes,
+                MintQuoteMethods::Except(&onchain),
+            )
+        };
+        let Some(cap) = cap else {
             return Ok(());
         };
         let unpaid = self
             .localstore
-            .count_unexpired_unpaid_mint_quotes(unix_time())
+            .count_unexpired_unpaid_mint_quotes(unix_time(), methods)
             .await?;
         if unpaid >= cap {
-            tracing::debug!(unpaid, cap, "unpaid mint quote cap reached");
+            tracing::debug!(%method, unpaid, cap, "unpaid mint quote cap reached");
             return Err(Error::UnpaidQuoteLimitReached);
         }
         Ok(())
@@ -613,18 +641,20 @@ mod tests {
 
     use async_trait::async_trait;
     use bip39::Mnemonic;
+    use cdk_common::amount::SplitTarget;
     use cdk_common::nut00::KnownMethod;
+    use cdk_common::nuts::{MintQuoteOnchainRequest, PreMintSecrets, SecretKey};
     use cdk_common::payment::{
         self, CreateIncomingPaymentResponse, Event, IncomingPaymentOptions, MakePaymentResponse,
         MintPayment, OutgoingPaymentOptions, PaymentIdentifier, PaymentQuoteResponse,
         SettingsResponse, WaitPaymentResponse,
     };
-    use cdk_common::{MintQuoteBolt11Request, PaymentMethod};
+    use cdk_common::{MintQuoteBolt11Request, MintRequest, PaymentMethod};
     use cdk_fake_wallet::FakeWallet;
     use futures::Stream;
 
     use super::*;
-    use crate::mint::{MintBuilder, MintMeltLimits};
+    use crate::mint::{MintBuilder, MintInput, MintMeltLimits};
     use crate::types::{FeeReserve, QuoteTTL};
     use crate::Amount;
 
@@ -734,15 +764,17 @@ mod tests {
             failing: std::sync::atomic::AtomicBool::new(false),
         });
         let mut builder = MintBuilder::new(db.clone());
-        builder
-            .add_payment_processor(
-                CurrencyUnit::Sat,
-                PaymentMethod::Known(KnownMethod::Bolt11),
-                MintMeltLimits::new(1, 10_000),
-                backend.clone(),
-            )
-            .await
-            .unwrap();
+        for method in [KnownMethod::Bolt11, KnownMethod::Onchain] {
+            builder
+                .add_payment_processor(
+                    CurrencyUnit::Sat,
+                    PaymentMethod::Known(method),
+                    MintMeltLimits::new(1, 10_000),
+                    backend.clone(),
+                )
+                .await
+                .unwrap();
+        }
         let mnemonic = Mnemonic::generate(12).unwrap();
         let mint = builder
             .with_state_limits(limits)
@@ -768,6 +800,37 @@ mod tests {
             .into(),
         )
         .await
+    }
+
+    async fn new_onchain_quote(
+        mint: &Mint,
+        key: &SecretKey,
+    ) -> Result<crate::mint::MintQuoteResponse<crate::mint::QuoteId>, Error> {
+        mint.get_mint_quote(
+            MintQuoteOnchainRequest {
+                unit: CurrencyUnit::Sat,
+                pubkey: key.public_key(),
+            }
+            .into(),
+        )
+        .await
+    }
+
+    /// The payment event of a confirmed deposit, as the on-chain backend sends it.
+    async fn deposit(mint: &Mint, quote: &crate::mint::QuoteId, amount: u64) {
+        let quote = mint
+            .localstore
+            .get_mint_quote(quote)
+            .await
+            .unwrap()
+            .unwrap();
+        mint.pay_mint_quote_for_request_id(WaitPaymentResponse {
+            payment_identifier: quote.request_lookup_id.clone(),
+            payment_amount: Amount::new(amount, CurrencyUnit::Sat),
+            payment_id: format!("{}:0", quote.id),
+        })
+        .await
+        .unwrap();
     }
 
     fn released(backend: &UnpaidBackend) -> Vec<String> {
@@ -905,6 +968,134 @@ mod tests {
             Err(Error::UnpaidQuoteLimitReached)
         ));
         assert_eq!(mint.mint_quotes().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_unpaid_quote_cap_counts_only_its_methods() {
+        const ONCHAIN_TTL: u64 = 86_400;
+        let limits = StateLimits {
+            max_unpaid_mint_quotes: Some(1),
+            max_unpaid_onchain_mint_quotes: Some(1),
+            onchain_mint_quote_ttl_secs: Some(ONCHAIN_TTL),
+            ..StateLimits::default()
+        };
+        let (mint, _backend) = unpaid_mint(limits).await;
+        let key = SecretKey::generate();
+        let created = unix_time();
+        let onchain = new_onchain_quote(&mint, &key).await.unwrap();
+        let expiry = onchain.expiry().expect("an on-chain quote expires");
+        assert!((created + ONCHAIN_TTL..=unix_time() + ONCHAIN_TTL).contains(&expiry));
+
+        // The unpaid on-chain quote does not take the slot of the other methods.
+        new_quote(&mint).await.unwrap();
+        assert!(matches!(
+            new_quote(&mint).await,
+            Err(Error::UnpaidQuoteLimitReached)
+        ));
+        assert!(matches!(
+            new_onchain_quote(&mint, &key).await,
+            Err(Error::UnpaidQuoteLimitReached)
+        ));
+        // A deposit frees the on-chain slot at once.
+        deposit(&mint, onchain.quote(), 1_000).await;
+        new_onchain_quote(&mint, &key).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_release_pass_skips_expired_onchain_quotes() {
+        let limits = StateLimits {
+            onchain_mint_quote_ttl_secs: Some(QUOTE_TTL),
+            ..StateLimits::default()
+        };
+        let (mint, backend) = unpaid_mint(limits).await;
+        let created = unix_time();
+        let key = SecretKey::generate();
+        let onchain = new_onchain_quote(&mint, &key)
+            .await
+            .unwrap()
+            .quote()
+            .clone();
+        let bolt11 = new_quote(&mint).await.unwrap().quote().clone();
+        let stored = |id| {
+            let localstore = mint.localstore.clone();
+            async move { localstore.get_mint_quote(&id).await.unwrap().unwrap() }
+        };
+        let onchain_quote = stored(onchain.clone()).await;
+        assert_ne!(onchain_quote.expiry, 0);
+        // A payment that a status check finds. The pass neither credits nor
+        // releases an on-chain quote: its address stays tracked.
+        backend
+            .paid
+            .lock()
+            .unwrap()
+            .insert(onchain_quote.request_lookup_id.to_string(), 1_000);
+
+        let after = created + QUOTE_TTL + UNPAID_QUOTE_RETENTION_SECS + 60;
+        let summary = mint.release_expired_unpaid_quotes(after).await.unwrap();
+        assert_eq!((summary.released, summary.credited), (1, 0));
+        assert_eq!(
+            released(&backend),
+            vec![stored(bolt11).await.request_lookup_id.to_string()]
+        );
+        assert_eq!(stored(onchain).await.amount_paid().value(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_deposit_after_the_onchain_expiry_is_credited_and_minted() {
+        let (mint, _backend) = unpaid_mint(StateLimits::default()).await;
+        let key = SecretKey::generate();
+        let id = crate::mint::QuoteId::new();
+        let expired = unix_time() - 3600;
+        let quote = MintQuote::new(
+            Some(id.clone()),
+            "bcrt1q-expired-deposit-address".to_string(),
+            CurrencyUnit::Sat,
+            None,
+            expired,
+            PaymentIdentifier::QuoteId(id.clone()),
+            Some(key.public_key()),
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::Known(KnownMethod::Onchain),
+            expired - QUOTE_TTL,
+            expired - QUOTE_TTL,
+            vec![],
+            vec![],
+            None,
+        );
+        let mut tx = mint.localstore.begin_transaction().await.unwrap();
+        tx.add_mint_quote(quote).await.unwrap();
+        tx.commit().await.unwrap();
+
+        deposit(&mint, &id, 1_000).await;
+        let credited = mint.localstore.get_mint_quote(&id).await.unwrap().unwrap();
+        assert_eq!(credited.amount_paid().value(), 1_000);
+        assert_eq!(credited.state(), cdk_common::MintQuoteState::Paid);
+
+        let keyset_id = *mint.get_active_keysets().get(&CurrencyUnit::Sat).unwrap();
+        let keys = mint.keyset_pubkeys(&keyset_id).unwrap().keysets[0]
+            .keys
+            .clone();
+        let fees: (u64, Vec<u64>) = (0, keys.iter().map(|key| key.0.to_u64()).collect());
+        let outputs = PreMintSecrets::random(
+            keyset_id,
+            Amount::from(1_000),
+            &SplitTarget::None,
+            &fees.into(),
+        )
+        .unwrap();
+        let mut request = MintRequest {
+            quote: id,
+            outputs: outputs.blinded_messages().to_vec(),
+            signature: None,
+        };
+        request.sign(&key).unwrap();
+        let issued = mint
+            .process_mint_request(MintInput::Single(request))
+            .await
+            .unwrap();
+        let total: u64 = issued.signatures.iter().map(|s| s.amount.to_u64()).sum();
+        assert_eq!(total, 1_000);
     }
 
     fn keyset(condition: &str, outcomes: &[&str], amount: u64) -> ConditionalOutstanding {

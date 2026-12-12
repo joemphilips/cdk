@@ -620,12 +620,18 @@ pub(crate) fn validate_settings(settings: &config::Settings) -> Result<()> {
     Ok(())
 }
 
-/// Build the unpaid quote cap and the melt outflow budget (MS1, MS3). An
-/// invalid value refuses the configuration.
+/// Build the unpaid quote caps, the on-chain quote lifetime and the melt
+/// outflow budget (MS1, MS3). An invalid value refuses the configuration.
 fn state_limits(settings: &config::Settings) -> Result<cdk::mint::StateLimits> {
     let limits = &settings.limits;
     if limits.max_unpaid_mint_quotes == Some(0) {
         bail!("limits.max_unpaid_mint_quotes must be positive");
+    }
+    if limits.max_unpaid_onchain_mint_quotes == Some(0) {
+        bail!("limits.max_unpaid_onchain_mint_quotes must be positive");
+    }
+    if limits.onchain_mint_quote_ttl_secs == 0 {
+        bail!("limits.onchain_mint_quote_ttl_secs must be positive");
     }
     let mut melt_budgets = HashMap::new();
     for (name, budget) in &limits.melt_budget {
@@ -655,6 +661,8 @@ fn state_limits(settings: &config::Settings) -> Result<cdk::mint::StateLimits> {
     }
     Ok(cdk::mint::StateLimits {
         max_unpaid_mint_quotes: limits.max_unpaid_mint_quotes,
+        max_unpaid_onchain_mint_quotes: limits.max_unpaid_onchain_mint_quotes,
+        onchain_mint_quote_ttl_secs: Some(limits.onchain_mint_quote_ttl_secs),
         melt_budgets,
         ..Default::default()
     })
