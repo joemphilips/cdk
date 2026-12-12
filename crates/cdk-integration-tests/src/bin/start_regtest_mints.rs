@@ -499,12 +499,15 @@ fn create_ldk_settings(
 }
 
 fn apply_onchain_settings(settings: &mut cdk_mintd::config::Settings, bdk_mnemonic: &Mnemonic) {
+    // The on-chain routes count in msat. The limits are the earlier sat
+    // limits, in msat.
     settings.onchain = Some(cdk_mintd::config::Onchain {
         onchain_backend: cdk_mintd::config::OnchainBackend::Bdk,
-        min_mint: 1.into(),
-        max_mint: 500_000.into(),
-        min_melt: 1.into(),
-        max_melt: 500_000.into(),
+        unit: CurrencyUnit::Msat,
+        min_mint: 1_000.into(),
+        max_mint: 500_000_000.into(),
+        min_melt: 1_000.into(),
+        max_melt: 500_000_000.into(),
     });
     settings.bdk = Some(cdk_mintd::config::Bdk {
         mnemonic: Some(bdk_mnemonic.to_string()),

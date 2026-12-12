@@ -910,6 +910,9 @@ fn validate_onchain_config(settings: &config::Settings) -> Result<()> {
                 anyhow!("BDK onchain backend selected but [bdk] config section is missing")
             })?;
             bdk.validate().map_err(anyhow::Error::msg)?;
+            if !matches!(onchain.unit, CurrencyUnit::Sat | CurrencyUnit::Msat) {
+                bail!("[onchain].unit must be sat or msat for the BDK backend");
+            }
         }
         #[cfg(feature = "fakewallet")]
         config::OnchainBackend::FakeWallet => {
@@ -1683,7 +1686,7 @@ async fn configure_onchain_backend_with_wallet_info(
                 let bdk = bdk_settings
                     .setup(
                         settings,
-                        cdk::nuts::CurrencyUnit::Sat,
+                        onchain_settings.unit.clone(),
                         None,
                         _work_dir,
                         _kv_store,
@@ -1701,7 +1704,7 @@ async fn configure_onchain_backend_with_wallet_info(
                 mint_builder = configure_backend_for_unit(
                     settings,
                     mint_builder,
-                    cdk::nuts::CurrencyUnit::Sat,
+                    onchain_settings.unit.clone(),
                     mint_melt_limits,
                     bdk,
                 )
@@ -4676,6 +4679,142 @@ backend = "fakewallet"
         let _ = std::fs::remove_dir_all(work_dir);
     }
 
+    #[cfg(all(feature = "bdk", feature = "sqlite"))]
+    fn bdk_settings_in_unit(unit: CurrencyUnit, min_mint: u64, min_melt: u64) -> config::Settings {
+        use crate::config::{Bdk, Onchain, OnchainBackend};
+
+        config::Settings {
+            onchain: Some(Onchain {
+                onchain_backend: OnchainBackend::Bdk,
+                unit,
+                min_mint: min_mint.into(),
+                max_mint: 5_000_000_000.into(),
+                min_melt: min_melt.into(),
+                max_melt: 5_000_000_000.into(),
+            }),
+            bdk: Some(Bdk {
+                network: Some("regtest".to_string()),
+                chain_source_type: Some("esplora".to_string()),
+                esplora_url: Some("http://127.0.0.1:1".to_string()),
+                mnemonic: Some(
+                    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+                        .to_string(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(all(feature = "bdk", feature = "sqlite"))]
+    #[tokio::test]
+    async fn bdk_onchain_registers_only_in_the_configured_msat_unit() {
+        use cdk::mint::MintBuilder;
+        use cdk_sqlite::mint::memory;
+
+        let work_dir = test_utils::unique_temp_path("cdk_mintd_bdk_msat_route");
+        // 20,000 sat for each deposit output and 10,000 sat for each send.
+        let settings = bdk_settings_in_unit(CurrencyUnit::Msat, 20_000_000, 10_000_000);
+        let localstore = Arc::new(memory::empty().await.expect("in-memory database"));
+        let builder = configure_onchain_backend(
+            &settings,
+            MintBuilder::new(localstore.clone()),
+            None,
+            &work_dir,
+            Some(localstore),
+        )
+        .await
+        .expect("configure BDK backend in msat");
+
+        let mint_info = builder.current_mint_info();
+        let onchain = PaymentMethod::Known(KnownMethod::Onchain);
+        let mint_routes: Vec<_> = mint_info
+            .nuts
+            .nut04
+            .methods
+            .iter()
+            .filter(|route| route.method == onchain)
+            .map(|route| (route.unit.clone(), route.min_amount))
+            .collect();
+        assert_eq!(
+            mint_routes,
+            vec![(CurrencyUnit::Msat, Some(20_000_000.into()))]
+        );
+        let melt_routes: Vec<_> = mint_info
+            .nuts
+            .nut05
+            .methods
+            .iter()
+            .filter(|route| route.method == onchain)
+            .map(|route| (route.unit.clone(), route.min_amount))
+            .collect();
+        assert_eq!(
+            melt_routes,
+            vec![(CurrencyUnit::Msat, Some(10_000_000.into()))]
+        );
+
+        drop(builder);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[cfg(all(feature = "bdk", feature = "sqlite"))]
+    #[tokio::test]
+    async fn bdk_per_output_minimum_is_the_msat_route_minimum_in_whole_sat() {
+        use cdk_common::payment::MintPayment;
+        use cdk_sqlite::mint::memory;
+
+        use crate::setup::OnchainBackendSetup;
+
+        for (min_mint_msat, expected_sat) in [(20_000_000, 20_000), (20_000_001, 20_001)] {
+            let work_dir = test_utils::unique_temp_path("cdk_mintd_bdk_msat_minimum");
+            let settings = bdk_settings_in_unit(CurrencyUnit::Msat, min_mint_msat, 1);
+            let kv = Arc::new(memory::empty().await.expect("in-memory database"));
+            let bdk = settings
+                .bdk
+                .clone()
+                .expect("BDK settings")
+                .setup(&settings, CurrencyUnit::Msat, None, &work_dir, Some(kv))
+                .await
+                .expect("set up BDK backend");
+
+            let onchain = bdk
+                .get_settings()
+                .await
+                .expect("backend settings")
+                .onchain
+                .expect("on-chain settings");
+            assert_eq!(onchain.min_receive_amount_sat, expected_sat);
+
+            drop(bdk);
+            let _ = std::fs::remove_dir_all(work_dir);
+        }
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn bdk_onchain_unit_must_be_sat_or_msat() {
+        let mut settings = config::Settings {
+            onchain: Some(config::Onchain {
+                onchain_backend: config::OnchainBackend::Bdk,
+                unit: CurrencyUnit::Usd,
+                ..Default::default()
+            }),
+            bdk: Some(config::Bdk {
+                network: Some("regtest".to_string()),
+                mnemonic: Some(TEST_MNEMONIC.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = validate_onchain_config(&settings).expect_err("BDK refuses a usd route");
+        assert!(err.to_string().contains("sat or msat"), "{err}");
+
+        for unit in [CurrencyUnit::Sat, CurrencyUnit::Msat] {
+            settings.onchain.as_mut().expect("on-chain settings").unit = unit;
+            validate_onchain_config(&settings).expect("BDK accepts sat and msat routes");
+        }
+    }
+
     #[cfg(all(feature = "fakewallet", feature = "sqlite"))]
     #[tokio::test]
     async fn configure_backend_for_methods_registers_websockets_and_fee() {
@@ -5354,10 +5493,46 @@ onchain_backend = "fakewallet"
         .expect("partial on-chain config should use defaults");
 
         let onchain = settings.onchain.expect("on-chain config should be present");
+        assert_eq!(onchain.unit, CurrencyUnit::Sat);
         assert_eq!(onchain.min_mint, 1.into());
         assert_eq!(onchain.max_mint, 500_000.into());
         assert_eq!(onchain.min_melt, 1.into());
         assert_eq!(onchain.max_melt, 500_000.into());
+    }
+
+    #[cfg(feature = "bdk")]
+    #[test]
+    fn test_load_settings_reads_the_onchain_route_unit() {
+        let _env_lock = crate::test_utils::env_lock();
+        clear_mintd_env();
+
+        let settings = load_settings_from_toml(
+            "cdk_mintd_onchain_route_unit",
+            &format!(
+                r#"
+[info]
+mnemonic = "{TEST_MNEMONIC}"
+
+[database]
+engine = "sqlite"
+
+[onchain]
+onchain_backend = "bdk"
+unit = "msat"
+min_mint = 20000000
+max_mint = 5000000000
+
+[bdk]
+network = "regtest"
+mnemonic = "{TEST_MNEMONIC}"
+"#
+            ),
+        )
+        .expect("on-chain config with an msat route");
+
+        let onchain = settings.onchain.expect("on-chain config should be present");
+        assert_eq!(onchain.unit, CurrencyUnit::Msat);
+        assert_eq!(onchain.min_mint, 20_000_000.into());
     }
 
     #[cfg(feature = "fakewallet")]

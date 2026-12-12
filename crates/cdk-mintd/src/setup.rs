@@ -12,6 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 #[cfg(feature = "fakewallet")]
 use bip39::rand::{thread_rng, Rng};
+#[cfg(feature = "bdk")]
+use cdk::amount::MSAT_IN_SAT;
 use cdk::cdk_database::KVStore;
 use cdk::cdk_payment::MintPayment;
 use cdk::nuts::CurrencyUnit;
@@ -810,7 +812,7 @@ impl OnchainBackendSetup for crate::config::Bdk {
     async fn setup(
         &self,
         settings: &Settings,
-        _unit: CurrencyUnit,
+        unit: CurrencyUnit,
         _runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
         work_dir: &Path,
         kv_store: Option<Arc<dyn KVStore<Err = cdk::cdk_database::Error> + Send + Sync>>,
@@ -826,11 +828,19 @@ impl OnchainBackendSetup for crate::config::Bdk {
 
         let chain_source = self.chain_source()?;
 
-        let min_receive_amount_sat = settings
-            .onchain
-            .as_ref()
-            .map(|onchain| onchain.min_mint.to_u64().max(self.min_receive_amount_sat))
-            .unwrap_or(self.min_receive_amount_sat);
+        // `min_mint` counts in the route unit. Each deposit output must reach
+        // it, so an msat minimum rounds up to the next whole sat.
+        let min_receive_amount_sat = match settings.onchain.as_ref() {
+            Some(onchain) => {
+                let route_minimum_sat = match unit {
+                    CurrencyUnit::Sat => onchain.min_mint.to_u64(),
+                    CurrencyUnit::Msat => onchain.min_mint.to_u64().div_ceil(MSAT_IN_SAT),
+                    _ => anyhow::bail!("The BDK backend serves sat or msat, not {unit}"),
+                };
+                route_minimum_sat.max(self.min_receive_amount_sat)
+            }
+            None => self.min_receive_amount_sat,
+        };
 
         let bdk = cdk_bdk::CdkBdk::new(
             mnemonic,

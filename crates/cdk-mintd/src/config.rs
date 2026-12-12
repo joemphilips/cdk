@@ -301,6 +301,8 @@ impl std::str::FromStr for OnchainBackend {
 #[serde(default)]
 pub struct Onchain {
     pub onchain_backend: OnchainBackend,
+    /// Unit of the BDK routes: `sat` or `msat`. The limits below count in it.
+    pub unit: CurrencyUnit,
     pub min_mint: Amount,
     pub max_mint: Amount,
     pub min_melt: Amount,
@@ -311,6 +313,7 @@ impl Default for Onchain {
     fn default() -> Self {
         Onchain {
             onchain_backend: OnchainBackend::default(),
+            unit: CurrencyUnit::Sat,
             min_mint: 1.into(),
             max_mint: 500_000.into(),
             min_melt: 1.into(),

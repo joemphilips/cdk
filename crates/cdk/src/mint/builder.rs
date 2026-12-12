@@ -659,18 +659,21 @@ impl MintBuilder {
             // Handle onchain methods
             PaymentMethod::Known(KnownMethod::Onchain) => {
                 if let Some(onchain_settings) = settings.onchain {
-                    let mint_min = Amount::from(
-                        limits
-                            .mint_min
-                            .to_u64()
-                            .max(onchain_settings.min_receive_amount_sat),
-                    );
-                    let melt_min = Amount::from(
-                        limits
-                            .melt_min
-                            .to_u64()
-                            .max(onchain_settings.min_send_amount_sat),
-                    );
+                    // The backend reports its minimums in sat. NUT-06 limits
+                    // count in the route unit, which can be msat. Another
+                    // unit has no sat rate and keeps the sat number.
+                    let in_route_unit = |sat: u64| match unit {
+                        CurrencyUnit::Sat | CurrencyUnit::Msat => {
+                            Amount::from(sat).convert_unit(&CurrencyUnit::Sat, &unit)
+                        }
+                        _ => Ok(Amount::from(sat)),
+                    };
+                    let mint_min = limits
+                        .mint_min
+                        .max(in_route_unit(onchain_settings.min_receive_amount_sat)?);
+                    let melt_min = limits
+                        .melt_min
+                        .max(in_route_unit(onchain_settings.min_send_amount_sat)?);
 
                     // Add to NUT04 (mint)
                     let mint_method_settings = MintMethodSettings {
@@ -1962,6 +1965,87 @@ mod tests {
         let melt_method = &mint_info.nuts.nut05.methods[0];
 
         assert_eq!(melt_method.min_amount, Some(Amount::from(2_000)));
+    }
+
+    #[tokio::test]
+    async fn test_add_payment_processor_onchain_advertises_backend_minimums_in_msat_route_unit() {
+        let localstore = Arc::new(memory::empty().await.unwrap());
+        let mut builder = MintBuilder::new(localstore);
+
+        // The backend reports its minimums in sat; the route counts in msat.
+        let settings = SettingsResponse {
+            unit: "sat".to_string(),
+            bolt11: None,
+            bolt12: None,
+            onchain: Some(OnchainSettings {
+                confirmations: 3,
+                min_receive_amount_sat: 20_000,
+                min_send_amount_sat: 10_000,
+            }),
+            custom: HashMap::new(),
+        };
+
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Msat,
+                PaymentMethod::Known(KnownMethod::Onchain),
+                MintMeltLimits::new(1, 5_000_000_000),
+                Arc::new(MockPaymentProcessor { settings }),
+            )
+            .await
+            .unwrap();
+
+        let mint_info = builder.current_mint_info();
+        let mint_method = &mint_info.nuts.nut04.methods[0];
+        assert_eq!(mint_method.unit, CurrencyUnit::Msat);
+        assert_eq!(mint_method.min_amount, Some(Amount::from(20_000_000)));
+        let melt_method = &mint_info.nuts.nut05.methods[0];
+        assert_eq!(melt_method.min_amount, Some(Amount::from(10_000_000)));
+    }
+
+    #[tokio::test]
+    async fn test_add_payment_processor_onchain_keeps_higher_configured_msat_minimum() {
+        let localstore = Arc::new(memory::empty().await.unwrap());
+        let mut builder = MintBuilder::new(localstore);
+
+        let settings = SettingsResponse {
+            unit: "sat".to_string(),
+            bolt11: None,
+            bolt12: None,
+            onchain: Some(OnchainSettings {
+                confirmations: 3,
+                min_receive_amount_sat: 1_000,
+                min_send_amount_sat: 546,
+            }),
+            custom: HashMap::new(),
+        };
+        // 20,000 sat and 10,000 sat in the msat route unit.
+        let limits = MintMeltLimits {
+            mint_min: Amount::from(20_000_000),
+            mint_max: Amount::from(5_000_000_000),
+            melt_min: Amount::from(10_000_000),
+            melt_max: Amount::from(5_000_000_000),
+        };
+
+        builder
+            .add_payment_processor(
+                CurrencyUnit::Msat,
+                PaymentMethod::Known(KnownMethod::Onchain),
+                limits,
+                Arc::new(MockPaymentProcessor { settings }),
+            )
+            .await
+            .unwrap();
+
+        let mint_info = builder.current_mint_info();
+        assert_eq!(
+            mint_info.nuts.nut04.methods[0].min_amount,
+            Some(Amount::from(20_000_000))
+        );
+        assert_eq!(
+            mint_info.nuts.nut05.methods[0].min_amount,
+            Some(Amount::from(10_000_000))
+        );
     }
 
     #[tokio::test]

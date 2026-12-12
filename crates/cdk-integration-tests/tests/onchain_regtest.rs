@@ -1,6 +1,7 @@
 //! Onchain Regtest Integration Tests
 //!
-//! This file contains tests for NUT-26 onchain payments against a regtest environment.
+//! This file contains tests for NUT-30 onchain payments against a regtest environment.
+//! The wallets use the msat unit: the on-chain routes of the regtest mints count in msat.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,13 +17,18 @@ use cdk_sqlite::wallet::memory;
 use futures::StreamExt;
 use tokio::time::timeout;
 
+/// A whole-sat amount in the msat unit of the on-chain routes.
+fn msat(sat: u64) -> cdk::amount::Amount {
+    cdk::amount::Amount::from(sat * 1000)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_onchain_mint() {
     let bitcoin_client = init_bitcoin_client().expect("Failed to init bitcoin client");
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -35,7 +41,7 @@ async fn test_onchain_mint() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -74,7 +80,7 @@ async fn test_onchain_mint() {
             match msg.into_inner() {
                 NotificationPayload::MintQuoteOnchainResponse(response) => {
                     assert_eq!(response.quote, mint_quote.id);
-                    if response.amount_paid == mint_amount.into() {
+                    if response.amount_paid == msat(mint_amount) {
                         paid_amount = response.amount_paid;
                         return;
                     }
@@ -86,7 +92,7 @@ async fn test_onchain_mint() {
     .await
     .expect("timeout waiting for notification");
 
-    assert_eq!(paid_amount, mint_amount.into());
+    assert_eq!(paid_amount, msat(mint_amount));
 
     // 6. Mint the tokens
     let proofs = wallet
@@ -99,8 +105,8 @@ async fn test_onchain_mint() {
         .await
         .expect("Failed to mint");
 
-    assert_eq!(proofs.total_amount().unwrap(), mint_amount.into());
-    assert_eq!(wallet.total_balance().await.unwrap(), mint_amount.into());
+    assert_eq!(proofs.total_amount().unwrap(), msat(mint_amount));
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -109,7 +115,7 @@ async fn test_onchain_melt() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -122,7 +128,7 @@ async fn test_onchain_melt() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -149,7 +155,7 @@ async fn test_onchain_melt() {
             match msg.into_inner() {
                 NotificationPayload::MintQuoteOnchainResponse(response) => {
                     assert_eq!(response.quote, mint_quote.id);
-                    if response.amount_paid == mint_amount.into() {
+                    if response.amount_paid == msat(mint_amount) {
                         paid_amount = response.amount_paid;
                         return;
                     }
@@ -161,7 +167,7 @@ async fn test_onchain_melt() {
     .await
     .expect("timeout waiting for notification");
 
-    assert_eq!(paid_amount, mint_amount.into());
+    assert_eq!(paid_amount, msat(mint_amount));
 
     wallet
         .wait_and_mint_quote(
@@ -173,14 +179,14 @@ async fn test_onchain_melt() {
         .await
         .unwrap();
 
-    assert_eq!(wallet.total_balance().await.unwrap(), mint_amount.into());
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 
     // 2. Request onchain melt options
     let dest_addr = bitcoin_client.get_new_address().unwrap();
     let melt_amount = 20_000;
 
     let melt_quotes = wallet
-        .quote_onchain_melt_options(&dest_addr.to_string(), melt_amount.into(), None)
+        .quote_onchain_melt_options(&dest_addr.to_string(), msat(melt_amount), None)
         .await
         .expect("Failed to get melt quotes");
 
@@ -220,7 +226,7 @@ async fn test_onchain_melt() {
     // Check balance
     let remaining_balance = wallet.total_balance().await.unwrap();
     // Balance should be mint_amount - melt_amount - fee
-    assert!(remaining_balance < (mint_amount - melt_amount).into());
+    assert!(remaining_balance < msat(mint_amount - melt_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -229,7 +235,7 @@ async fn test_onchain_melt_selects_standard_fee_index() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -240,7 +246,7 @@ async fn test_onchain_melt_selects_standard_fee_index() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -267,7 +273,7 @@ async fn test_onchain_melt_selects_standard_fee_index() {
     let dest_addr = bitcoin_client.get_new_address().unwrap();
     let melt_amount = 20_000;
     let melt_quotes = wallet
-        .quote_onchain_melt_options(&dest_addr.to_string(), melt_amount.into(), None)
+        .quote_onchain_melt_options(&dest_addr.to_string(), msat(melt_amount), None)
         .await
         .expect("Failed to get melt quotes");
 
@@ -310,7 +316,7 @@ async fn test_onchain_melt_selects_standard_fee_index() {
     .expect("timeout waiting for melt confirmation");
 
     let remaining_balance = wallet.total_balance().await.unwrap();
-    assert!(remaining_balance < (mint_amount - melt_amount).into());
+    assert!(remaining_balance < msat(mint_amount - melt_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -320,7 +326,7 @@ async fn test_onchain_restore() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         seed,
         None,
@@ -333,7 +339,7 @@ async fn test_onchain_restore() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -357,12 +363,12 @@ async fn test_onchain_restore() {
         .await
         .unwrap();
 
-    assert_eq!(wallet.total_balance().await.unwrap(), mint_amount.into());
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 
     // 2. Create a new wallet instance with the same seed
     let wallet_2 = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         seed,
         None,
@@ -373,8 +379,8 @@ async fn test_onchain_restore() {
 
     // 3. Restore the wallet
     let restored = wallet_2.restore().await.unwrap();
-    assert_eq!(restored.unspent, mint_amount.into());
-    assert_eq!(wallet_2.total_balance().await.unwrap(), mint_amount.into());
+    assert_eq!(restored.unspent, msat(mint_amount));
+    assert_eq!(wallet_2.total_balance().await.unwrap(), msat(mint_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -383,7 +389,7 @@ async fn test_onchain_mint_multiple_payments() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -398,7 +404,7 @@ async fn test_onchain_mint_multiple_payments() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(total_amount.into()),
+            Some(msat(total_amount)),
             None,
             None,
         )
@@ -423,14 +429,14 @@ async fn test_onchain_mint_multiple_payments() {
     let mut stream = wallet.proof_stream(mint_quote, SplitTarget::default(), None);
     let mut proofs = Proofs::new();
 
-    while proofs.total_amount().unwrap() < total_amount.into() {
+    while proofs.total_amount().unwrap() < msat(total_amount) {
         if let Some(Ok(p)) = stream.next().await {
             proofs.extend(p);
         }
     }
 
-    assert_eq!(proofs.total_amount().unwrap(), total_amount.into());
-    assert_eq!(wallet.total_balance().await.unwrap(), total_amount.into());
+    assert_eq!(proofs.total_amount().unwrap(), msat(total_amount));
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(total_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -439,7 +445,7 @@ async fn test_onchain_melt_prefer_async() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -452,7 +458,7 @@ async fn test_onchain_melt_prefer_async() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -481,7 +487,7 @@ async fn test_onchain_melt_prefer_async() {
     let melt_amount = 20_000;
 
     let melt_quotes = wallet
-        .quote_onchain_melt_options(&dest_addr.to_string(), melt_amount.into(), None)
+        .quote_onchain_melt_options(&dest_addr.to_string(), msat(melt_amount), None)
         .await
         .unwrap();
 
@@ -529,7 +535,7 @@ async fn test_onchain_mint_underpaid() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -543,7 +549,7 @@ async fn test_onchain_mint_underpaid() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(quote_amount.into()),
+            Some(msat(quote_amount)),
             None,
             None,
         )
@@ -563,28 +569,28 @@ async fn test_onchain_mint_underpaid() {
     let mut quote = mint_quote.clone();
     for _ in 0..30 {
         quote = wallet.check_mint_quote_status(&quote.id).await.unwrap();
-        if quote.amount_paid >= actual_paid.into() {
+        if quote.amount_paid >= msat(actual_paid) {
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
-    assert!(quote.amount_paid >= actual_paid.into());
+    assert!(quote.amount_paid >= msat(actual_paid));
 
     let proofs = wallet
         .mint(&quote.id, SplitTarget::default(), None)
         .await
         .unwrap();
 
-    assert_eq!(proofs.total_amount().unwrap(), actual_paid.into());
-    assert_eq!(wallet.total_balance().await.unwrap(), actual_paid.into());
+    assert_eq!(proofs.total_amount().unwrap(), msat(actual_paid));
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(actual_paid));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_onchain_mint_unique_addresses() {
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -597,7 +603,7 @@ async fn test_onchain_mint_unique_addresses() {
     let mint_quote_1 = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -608,7 +614,7 @@ async fn test_onchain_mint_unique_addresses() {
     let mint_quote_2 = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -631,7 +637,7 @@ async fn test_onchain_concurrent_mint_quotes() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -646,19 +652,19 @@ async fn test_onchain_concurrent_mint_quotes() {
     let (quote_1, quote_2, quote_3) = tokio::try_join!(
         wallet.mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount_1.into()),
+            Some(msat(mint_amount_1)),
             None,
             None,
         ),
         wallet.mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount_2.into()),
+            Some(msat(mint_amount_2)),
             None,
             None,
         ),
         wallet.mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount_3.into()),
+            Some(msat(mint_amount_3)),
             None,
             None,
         ),
@@ -703,12 +709,12 @@ async fn test_onchain_concurrent_mint_quotes() {
     )
     .expect("Failed to mint concurrently");
 
-    assert_eq!(proofs_1.total_amount().unwrap(), mint_amount_1.into());
-    assert_eq!(proofs_2.total_amount().unwrap(), mint_amount_2.into());
-    assert_eq!(proofs_3.total_amount().unwrap(), mint_amount_3.into());
+    assert_eq!(proofs_1.total_amount().unwrap(), msat(mint_amount_1));
+    assert_eq!(proofs_2.total_amount().unwrap(), msat(mint_amount_2));
+    assert_eq!(proofs_3.total_amount().unwrap(), msat(mint_amount_3));
 
     let total_expected = mint_amount_1 + mint_amount_2 + mint_amount_3;
-    assert_eq!(wallet.total_balance().await.unwrap(), total_expected.into());
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(total_expected));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -717,7 +723,7 @@ async fn test_onchain_concurrent_melt_quotes() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -730,7 +736,7 @@ async fn test_onchain_concurrent_melt_quotes() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -754,7 +760,7 @@ async fn test_onchain_concurrent_melt_quotes() {
         .await
         .unwrap();
 
-    assert_eq!(wallet.total_balance().await.unwrap(), mint_amount.into());
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 
     // 2. Prepare 3 destinations and request options
     let dest_1 = bitcoin_client.get_new_address().unwrap();
@@ -767,15 +773,15 @@ async fn test_onchain_concurrent_melt_quotes() {
 
     // Request options sequentially because quote creation isn't the complex state mutation
     let options_1 = wallet
-        .quote_onchain_melt_options(&dest_1.to_string(), melt_amount_1.into(), None)
+        .quote_onchain_melt_options(&dest_1.to_string(), msat(melt_amount_1), None)
         .await
         .unwrap();
     let options_2 = wallet
-        .quote_onchain_melt_options(&dest_2.to_string(), melt_amount_2.into(), None)
+        .quote_onchain_melt_options(&dest_2.to_string(), msat(melt_amount_2), None)
         .await
         .unwrap();
     let options_3 = wallet
-        .quote_onchain_melt_options(&dest_3.to_string(), melt_amount_3.into(), None)
+        .quote_onchain_melt_options(&dest_3.to_string(), msat(melt_amount_3), None)
         .await
         .unwrap();
 
@@ -844,7 +850,7 @@ async fn test_onchain_concurrent_melt_quotes() {
     // Balance should be reduced by the melts and their fees
     let final_balance = wallet.total_balance().await.unwrap();
     let total_melted = melt_amount_1 + melt_amount_2 + melt_amount_3;
-    assert!(final_balance < (mint_amount - total_melted).into());
+    assert!(final_balance < msat(mint_amount - total_melted));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_mint_unissued_quotes_onchain() {
@@ -854,7 +860,7 @@ async fn test_mint_unissued_quotes_onchain() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         localstore.clone(),
         seed,
         None,
@@ -867,7 +873,7 @@ async fn test_mint_unissued_quotes_onchain() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -912,15 +918,12 @@ async fn test_mint_unissued_quotes_onchain() {
     // Verify the amount minted is correct
     assert_eq!(
         total_minted,
-        cdk::amount::Amount::from(mint_amount),
+        msat(mint_amount),
         "mint_unissued_quotes should have minted the onchain quote"
     );
 
     // Verify wallet balance matches
-    assert_eq!(
-        wallet.total_balance().await.unwrap(),
-        cdk::amount::Amount::from(mint_amount)
-    );
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 
     // Calling mint_unissued_quotes again should return 0 (quote already fully issued)
     let second_check = wallet.mint_unissued_quotes().await.unwrap();
@@ -932,7 +935,7 @@ async fn test_mint_unissued_quotes_onchain() {
 
     let restarted_wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         localstore,
         seed,
         None,
@@ -941,7 +944,7 @@ async fn test_mint_unissued_quotes_onchain() {
 
     assert_eq!(
         restarted_wallet.total_balance().await.unwrap(),
-        cdk::amount::Amount::from(mint_amount),
+        msat(mint_amount),
         "Restarted wallet should retain minted proofs"
     );
     let restart_check = restarted_wallet.mint_unissued_quotes().await.unwrap();
@@ -958,7 +961,7 @@ async fn test_check_all_mint_quotes_onchain() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -971,7 +974,7 @@ async fn test_check_all_mint_quotes_onchain() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -1012,7 +1015,7 @@ async fn test_check_all_mint_quotes_onchain() {
             match msg.into_inner() {
                 NotificationPayload::MintQuoteOnchainResponse(response) => {
                     assert_eq!(response.quote, mint_quote.id);
-                    if response.amount_paid == mint_amount.into() {
+                    if response.amount_paid == msat(mint_amount) {
                         paid_amount = response.amount_paid;
                         return;
                     }
@@ -1023,7 +1026,7 @@ async fn test_check_all_mint_quotes_onchain() {
     })
     .await
     .expect("timeout waiting for notification");
-    assert_eq!(paid_amount, cdk::amount::Amount::from(mint_amount));
+    assert_eq!(paid_amount, msat(mint_amount));
 
     // Verify initial balance is zero
     assert_eq!(
@@ -1037,15 +1040,12 @@ async fn test_check_all_mint_quotes_onchain() {
     // Verify the amount minted is correct
     assert_eq!(
         total_minted,
-        cdk::amount::Amount::from(mint_amount),
+        msat(mint_amount),
         "mint_unissued_quotes should have minted the onchain quote"
     );
 
     // Verify wallet balance matches
-    assert_eq!(
-        wallet.total_balance().await.unwrap(),
-        cdk::amount::Amount::from(mint_amount)
-    );
+    assert_eq!(wallet.total_balance().await.unwrap(), msat(mint_amount));
 
     // Calling mint_unissued_quotes again should return 0 (quote already fully issued)
     let second_check = wallet.mint_unissued_quotes().await.unwrap();
@@ -1062,7 +1062,7 @@ async fn test_onchain_quote_amount_issued_tracking() {
 
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -1074,7 +1074,7 @@ async fn test_onchain_quote_amount_issued_tracking() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -1107,7 +1107,7 @@ async fn test_onchain_quote_amount_issued_tracking() {
             match msg.into_inner() {
                 NotificationPayload::MintQuoteOnchainResponse(response) => {
                     assert_eq!(response.quote, mint_quote.id);
-                    if response.amount_paid == mint_amount.into() {
+                    if response.amount_paid == msat(mint_amount) {
                         return;
                     }
                 }
@@ -1122,10 +1122,7 @@ async fn test_onchain_quote_amount_issued_tracking() {
         .check_mint_quote_status(&mint_quote.id)
         .await
         .unwrap();
-    assert_eq!(
-        quote_after_payment.amount_paid,
-        cdk::amount::Amount::from(mint_amount)
-    );
+    assert_eq!(quote_after_payment.amount_paid, msat(mint_amount));
     assert_eq!(
         quote_after_payment.amount_issued,
         cdk::amount::Amount::from(0)
@@ -1140,21 +1137,15 @@ async fn test_onchain_quote_amount_issued_tracking() {
         .check_mint_quote_status(&mint_quote.id)
         .await
         .unwrap();
-    assert_eq!(
-        quote_after_mint.amount_paid,
-        cdk::amount::Amount::from(mint_amount)
-    );
-    assert_eq!(
-        quote_after_mint.amount_issued,
-        cdk::amount::Amount::from(mint_amount)
-    );
+    assert_eq!(quote_after_mint.amount_paid, msat(mint_amount));
+    assert_eq!(quote_after_mint.amount_issued, msat(mint_amount));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_onchain_attempt_to_mint_unpaid() {
     let wallet = Wallet::new(
         &get_mint_url_from_env(),
-        CurrencyUnit::Sat,
+        CurrencyUnit::Msat,
         Arc::new(memory::empty().await.unwrap()),
         Mnemonic::generate(12).unwrap().to_seed_normalized(""),
         None,
@@ -1166,7 +1157,7 @@ async fn test_onchain_attempt_to_mint_unpaid() {
     let mint_quote = wallet
         .mint_quote(
             PaymentMethod::from_str("onchain").unwrap(),
-            Some(mint_amount.into()),
+            Some(msat(mint_amount)),
             None,
             None,
         )
@@ -1177,7 +1168,7 @@ async fn test_onchain_attempt_to_mint_unpaid() {
     let fee_and_amounts = (0, ((0..32).map(|x| 2u64.pow(x)).collect::<Vec<_>>())).into();
     let premint_secrets = cdk::nuts::PreMintSecrets::random(
         active_keyset.id,
-        mint_amount.into(),
+        msat(mint_amount),
         &cdk::amount::SplitTarget::default(),
         &fee_and_amounts,
     )

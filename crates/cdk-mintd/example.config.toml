@@ -178,6 +178,8 @@ backend = "fakewallet"
 # Use `fakewallet` with `backend = "fakewallet"` for fully fake rails, or with
 # `backend = "none"` for fake onchain-only testing.
 onchain_backend = "fakewallet"
+# Unit of the BDK routes: `sat` (default) or `msat`. The limits below count in it.
+# unit = "sat"
 # min_mint=1000
 # max_mint=1000000
 # min_melt=1000
