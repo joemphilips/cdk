@@ -1,6 +1,6 @@
 -- Store each amount and fee in the unit of its route as BIGINT.
 --
--- INTEGER holds at most 2^31 - 1. In msat that is about 21,474 sat. An msat
+-- INTEGER holds at most 2^31 - 1. In msat that is about 2,147,483 sat. An msat
 -- on-chain route goes above it: its maximum is 5,000,000 sat (5 * 10^9 msat),
 -- and a proof of 2^32 msat is a normal denomination of such an amount.
 --

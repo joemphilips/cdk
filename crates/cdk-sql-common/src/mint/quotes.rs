@@ -1502,8 +1502,8 @@ where
             .get()
             .await
             .map_err(|e| Error::Database(Box::new(e)))?;
-        // Two sums, so that each one can use its index (state, paid_time). PostgreSQL
-        // stores both amounts as INTEGER: add them as BIGINT, so a large sum cannot overflow.
+        // Two sums, so that each one can use its index (state, paid_time). A PostgreSQL
+        // sum of BIGINT is NUMERIC: cast it to BIGINT for the read.
         let outflow = query(
             r#"
             SELECT CAST(
