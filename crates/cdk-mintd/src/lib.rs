@@ -918,8 +918,14 @@ fn validate_onchain_config(settings: &config::Settings) -> Result<()> {
                 anyhow!("BDK onchain backend selected but [bdk] config section is missing")
             })?;
             bdk.validate().map_err(anyhow::Error::msg)?;
-            if !matches!(onchain.unit, CurrencyUnit::Sat | CurrencyUnit::Msat) {
-                bail!("[onchain].unit must be sat or msat for the BDK backend");
+            match onchain.unit {
+                Some(CurrencyUnit::Sat | CurrencyUnit::Msat) => {}
+                Some(_) => bail!("[onchain].unit must be sat or msat for the BDK backend"),
+                None => bail!("[onchain].unit is required for the BDK backend: sat or msat"),
+            }
+            // Each quote reveals an address that the wallet tracks for ever.
+            if settings.limits.max_unpaid_onchain_mint_quotes.is_none() {
+                bail!("limits.max_unpaid_onchain_mint_quotes is required for the BDK backend");
             }
         }
         #[cfg(feature = "fakewallet")]
@@ -1691,14 +1697,11 @@ async fn configure_onchain_backend_with_wallet_info(
                 let bdk_settings = settings.bdk.clone().ok_or_else(|| {
                     anyhow!("BDK onchain backend selected but [bdk] config section is missing")
                 })?;
+                let unit = onchain_settings.unit.clone().ok_or_else(|| {
+                    anyhow!("[onchain].unit is required for the BDK backend: sat or msat")
+                })?;
                 let bdk = bdk_settings
-                    .setup(
-                        settings,
-                        onchain_settings.unit.clone(),
-                        None,
-                        _work_dir,
-                        _kv_store,
-                    )
+                    .setup(settings, unit.clone(), None, _work_dir, _kv_store)
                     .await?;
                 let bdk = Arc::new(bdk);
 
@@ -1709,14 +1712,9 @@ async fn configure_onchain_backend_with_wallet_info(
                     }));
                 }
 
-                mint_builder = configure_backend_for_unit(
-                    settings,
-                    mint_builder,
-                    onchain_settings.unit.clone(),
-                    mint_melt_limits,
-                    bdk,
-                )
-                .await?;
+                mint_builder =
+                    configure_backend_for_unit(settings, mint_builder, unit, mint_melt_limits, bdk)
+                        .await?;
             }
             OnchainBackend::None => {}
             #[cfg(feature = "fakewallet")]
@@ -3306,6 +3304,10 @@ backend = "none"
 
 [onchain]
 onchain_backend = "bdk"
+unit = "sat"
+
+[limits]
+max_unpaid_onchain_mint_quotes = 100
 
 [bdk]
 network = "regtest"
@@ -4619,6 +4621,7 @@ backend = "fakewallet"
         let settings = config::Settings {
             onchain: Some(Onchain {
                 onchain_backend: OnchainBackend::Bdk,
+                unit: Some(CurrencyUnit::Sat),
                 ..Default::default()
             }),
             bdk: Some(Bdk {
@@ -4694,7 +4697,7 @@ backend = "fakewallet"
         config::Settings {
             onchain: Some(Onchain {
                 onchain_backend: OnchainBackend::Bdk,
-                unit,
+                unit: Some(unit),
                 min_mint: min_mint.into(),
                 max_mint: 5_000_000_000.into(),
                 min_melt: min_melt.into(),
@@ -4800,11 +4803,11 @@ backend = "fakewallet"
 
     #[cfg(feature = "bdk")]
     #[test]
-    fn bdk_onchain_unit_must_be_sat_or_msat() {
-        let mut settings = config::Settings {
+    fn bdk_onchain_needs_a_route_unit_and_an_unpaid_quote_cap() {
+        let bdk_settings = |unit: Option<CurrencyUnit>, cap: Option<u64>| config::Settings {
             onchain: Some(config::Onchain {
                 onchain_backend: config::OnchainBackend::Bdk,
-                unit: CurrencyUnit::Usd,
+                unit,
                 ..Default::default()
             }),
             bdk: Some(config::Bdk {
@@ -4812,14 +4815,37 @@ backend = "fakewallet"
                 mnemonic: Some(TEST_MNEMONIC.to_string()),
                 ..Default::default()
             }),
+            limits: config::Limits {
+                max_unpaid_onchain_mint_quotes: cap,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let err = validate_onchain_config(&settings).expect_err("BDK refuses a usd route");
-        assert!(err.to_string().contains("sat or msat"), "{err}");
 
-        for unit in [CurrencyUnit::Sat, CurrencyUnit::Msat] {
-            settings.onchain.as_mut().expect("on-chain settings").unit = unit;
-            validate_onchain_config(&settings).expect("BDK accepts sat and msat routes");
+        for (unit, cap, refusal) in [
+            // A default sat unit would add a sat keyset to an msat mint.
+            (None, Some(100), Some("[onchain].unit")),
+            (Some(CurrencyUnit::Usd), Some(100), Some("sat or msat")),
+            // Without a cap, each free quote tracks an address for ever.
+            (
+                Some(CurrencyUnit::Msat),
+                None,
+                Some("max_unpaid_onchain_mint_quotes"),
+            ),
+            (Some(CurrencyUnit::Sat), Some(100), None),
+            (Some(CurrencyUnit::Msat), Some(100), None),
+        ] {
+            let result = validate_onchain_config(&bdk_settings(unit.clone(), cap));
+            match refusal {
+                Some(expected) => {
+                    let err = result.expect_err("BDK refuses this configuration");
+                    assert!(
+                        err.to_string().contains(expected),
+                        "unit {unit:?}, cap {cap:?}: {err}"
+                    );
+                }
+                None => result.expect("BDK accepts this configuration"),
+            }
         }
     }
 
@@ -5501,7 +5527,7 @@ onchain_backend = "fakewallet"
         .expect("partial on-chain config should use defaults");
 
         let onchain = settings.onchain.expect("on-chain config should be present");
-        assert_eq!(onchain.unit, CurrencyUnit::Sat);
+        assert_eq!(onchain.unit, None);
         assert_eq!(onchain.min_mint, 1.into());
         assert_eq!(onchain.max_mint, 500_000.into());
         assert_eq!(onchain.min_melt, 1.into());
@@ -5530,6 +5556,9 @@ unit = "msat"
 min_mint = 20000000
 max_mint = 5000000000
 
+[limits]
+max_unpaid_onchain_mint_quotes = 100
+
 [bdk]
 network = "regtest"
 mnemonic = "{TEST_MNEMONIC}"
@@ -5539,7 +5568,7 @@ mnemonic = "{TEST_MNEMONIC}"
         .expect("on-chain config with an msat route");
 
         let onchain = settings.onchain.expect("on-chain config should be present");
-        assert_eq!(onchain.unit, CurrencyUnit::Msat);
+        assert_eq!(onchain.unit, Some(CurrencyUnit::Msat));
         assert_eq!(onchain.min_mint, 20_000_000.into());
     }
 

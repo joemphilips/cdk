@@ -1874,6 +1874,10 @@ backend = "none"
 
 [onchain]
 onchain_backend = "bdk"
+unit = "sat"
+
+[limits]
+max_unpaid_onchain_mint_quotes = 100
 
 [bdk]
 network = "regtest"

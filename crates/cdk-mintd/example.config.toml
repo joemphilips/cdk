@@ -178,8 +178,9 @@ backend = "fakewallet"
 # Use `fakewallet` with `backend = "fakewallet"` for fully fake rails, or with
 # `backend = "none"` for fake onchain-only testing.
 onchain_backend = "fakewallet"
-# Unit of the BDK routes: `sat` (default) or `msat`. The limits below count in it.
-# unit = "sat"
+# Unit of the BDK routes: `sat` or `msat`. The BDK backend requires it.
+# The limits below count in it.
+unit = "sat"
 # min_mint=1000
 # max_mint=1000000
 # min_melt=1000
@@ -416,6 +417,12 @@ max_delay_time = 3
 max_inputs = 1000
 # Maximum number of outputs allowed per transaction (mint/swap/melt)
 max_outputs = 1000
+# Largest number of unexpired unpaid on-chain mint quotes. The BDK backend
+# requires it: each quote reveals an address that the wallet tracks for ever.
+# max_unpaid_onchain_mint_quotes = 1000
+# Lifetime of an on-chain mint quote in seconds (default 86400). A payment
+# after the expiry is still credited.
+# onchain_mint_quote_ttl_secs = 86400
 
 # Per-client HTTP request rate limits (optional). Without this table there is
 # no limit. With it, every field and every class table is required.

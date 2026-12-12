@@ -21,7 +21,7 @@ pub(crate) fn configured_units(settings: &Settings) -> Result<HashSet<CurrencyUn
             OnchainBackend::None => {}
             #[cfg(feature = "bdk")]
             OnchainBackend::Bdk => {
-                units.insert(onchain.unit.clone());
+                units.extend(onchain.unit.clone());
             }
             #[cfg(feature = "fakewallet")]
             OnchainBackend::FakeWallet if units.is_empty() => {
@@ -111,7 +111,7 @@ mod tests {
         let onchain_only = |unit| Settings {
             onchain: Some(Onchain {
                 onchain_backend: OnchainBackend::Bdk,
-                unit,
+                unit: Some(unit),
                 ..Default::default()
             }),
             ..Default::default()
@@ -119,17 +119,6 @@ mod tests {
         assert_eq!(
             configured_units(&onchain_only(CurrencyUnit::Msat)).unwrap(),
             HashSet::from([CurrencyUnit::Msat])
-        );
-        assert_eq!(
-            configured_units(&Settings {
-                onchain: Some(Onchain {
-                    onchain_backend: OnchainBackend::Bdk,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .unwrap(),
-            HashSet::from([CurrencyUnit::Sat])
         );
     }
 

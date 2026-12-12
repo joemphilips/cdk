@@ -503,12 +503,13 @@ fn apply_onchain_settings(settings: &mut cdk_mintd::config::Settings, bdk_mnemon
     // limits, in msat.
     settings.onchain = Some(cdk_mintd::config::Onchain {
         onchain_backend: cdk_mintd::config::OnchainBackend::Bdk,
-        unit: CurrencyUnit::Msat,
+        unit: Some(CurrencyUnit::Msat),
         min_mint: 1_000.into(),
         max_mint: 500_000_000.into(),
         min_melt: 1_000.into(),
         max_melt: 500_000_000.into(),
     });
+    settings.limits.max_unpaid_onchain_mint_quotes = Some(1_000);
     settings.bdk = Some(cdk_mintd::config::Bdk {
         mnemonic: Some(bdk_mnemonic.to_string()),
         network: Some("regtest".to_string()),
