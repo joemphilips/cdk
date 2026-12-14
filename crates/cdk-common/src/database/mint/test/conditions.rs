@@ -1301,9 +1301,33 @@ where
         .get_conditional_keysets_for_conditions(&condition_ids)
         .await
         .unwrap();
-    assert!(maps
-        .values()
-        .all(|map| map.len() == 1 && !map.values().any(|id| *id == nested_id)));
+    let root_ids = ["001711afb1de20e1", "001711afb1de20e2"];
+    assert_eq!(maps.len(), 2);
+    for (component, id) in components.iter().zip(root_ids) {
+        let expected =
+            std::collections::HashMap::from([("YES".to_string(), Id::from_str(id).unwrap())]);
+        assert_eq!(maps.get(&component.condition_id), Some(&expected));
+    }
+    // A transaction finds the same keysets by collection ID.
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    for (collection_id, expected) in [
+        (nested_collection_id.clone(), Some((nested_id, 2))),
+        (
+            components[1].outcome_collection_id.clone(),
+            Some((Id::from_str(root_ids[1]).unwrap(), 1)),
+        ),
+        ("7f".repeat(32), None),
+    ] {
+        let found = tx
+            .get_conditional_keyset_by_collection_id(&collection_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.map(|keyset| (keyset.keyset_id, keyset.depth)),
+            expected
+        );
+    }
+    tx.rollback().await.unwrap();
     let listed = db
         .get_all_conditional_keyset_infos(None, None, None)
         .await

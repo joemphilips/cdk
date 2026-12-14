@@ -99,6 +99,82 @@ mod test {
         let _ = remove_file(path);
     }
 
+    /// A nested keyset row whose depth is not the number of its component
+    /// rows is an error on every read path, never a keyset of other components.
+    #[cfg(feature = "conditional-tokens")]
+    #[tokio::test]
+    async fn nested_keyset_depth_must_match_its_component_rows() {
+        let path =
+            std::env::temp_dir().join(format!("cdk-nested-depth-{}.db", uuid::Uuid::new_v4()));
+        let db = MintSqliteDatabase::new(path.clone()).await.unwrap();
+        let pool = Pool::<SqliteConnectionManager>::new(Config::from(path.clone()));
+        let conn = pool.get().await.unwrap();
+        let (conditions, roots) = (["5d".repeat(32), "5e".repeat(32)], ["6d", "6e"]);
+        let nested = "7d".repeat(32);
+        let keyset_id = Id::from_str("001711afb1de20e3").unwrap();
+        query(&format!(
+            r#"
+            INSERT INTO conditions (condition_id, announcements_json, created_at)
+                VALUES ('{c0}', '["deadbeef"]', 1), ('{c1}', '["deadbeef"]', 1);
+            INSERT INTO conditional_keyset (id, unit, active, valid_from, derivation_path,
+                amounts, condition_id, outcome_collection, outcome_collection_id, created_at,
+                depth)
+                VALUES ('{keyset_id}', 'sat', 1, 0, 'm/0''/0''/0''', '[1,2]',
+                '{c0}', 'YES', '{nested}', 1, 2);
+            INSERT INTO conditional_keyset_component (keyset_id, ordinal, condition_id,
+                outcome_collection, outcome_collection_id)
+                VALUES ('{keyset_id}', 0, '{c0}', 'YES', '{r0}'),
+                ('{keyset_id}', 1, '{c1}', 'HI', '{r1}');
+            "#,
+            c0 = conditions[0],
+            c1 = conditions[1],
+            r0 = roots[0].repeat(32),
+            r1 = roots[1].repeat(32),
+        ))
+        .unwrap()
+        .batch(&*conn)
+        .await
+        .unwrap();
+
+        // Which of the three read paths answer without an error.
+        let reads = || async {
+            [
+                db.get_conditional_keyset_components(&keyset_id)
+                    .await
+                    .is_ok(),
+                db.get_conditional_keyset_by_collection_id(&nested)
+                    .await
+                    .is_ok(),
+                db.get_all_conditional_keyset_infos(None, None, None)
+                    .await
+                    .is_ok(),
+            ]
+        };
+        assert_eq!(reads().await, [true; 3]);
+        let components = db
+            .get_conditional_keyset_components(&keyset_id)
+            .await
+            .unwrap()
+            .expect("a nested keyset");
+        assert_eq!(components.len(), 2);
+
+        for corruption in [
+            // One component row less than the depth.
+            "UPDATE conditional_keyset SET depth = 3",
+            // One component row more than the depth.
+            "UPDATE conditional_keyset SET depth = 2;
+             DELETE FROM conditional_keyset_component WHERE ordinal = 1",
+            // No component at all.
+            "UPDATE conditional_keyset SET depth = 0;
+             DELETE FROM conditional_keyset_component",
+        ] {
+            query(corruption).unwrap().batch(&*conn).await.unwrap();
+            assert_eq!(reads().await, [false; 3], "{corruption}");
+        }
+        drop(db);
+        let _ = remove_file(path);
+    }
+
     #[cfg(feature = "conditional-tokens")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn condition_lock_serializes_attestation_across_connections() {
