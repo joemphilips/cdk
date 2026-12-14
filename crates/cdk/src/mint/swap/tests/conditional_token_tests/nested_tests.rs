@@ -204,7 +204,7 @@ async fn settlement_rejects_nested_keyset_like_another_condition() {
 }
 
 #[tokio::test]
-async fn redeem_rejects_nested_inputs_before_and_after_both_results() {
+async fn redeem_pays_collateral_for_nested_inputs_after_both_results() {
     let mint = nested_test_mint().await;
     let fixture = nested_fixture(&mint).await;
     let regular = get_regular_keyset_id(&mint);
@@ -219,8 +219,11 @@ async fn redeem_rejects_nested_inputs_before_and_after_both_results() {
             inputs: nested_proofs(&mint, fixture.nested, 8).await,
             outputs: create_premint(&mint, regular, Amount::from(7)).0,
         };
-        let error = mint.process_redeem_outcome(request).await.unwrap_err();
-        assert_eq!(code(error), ErrorCode::OutputsMustUseRegularKeyset);
+        let result = mint.process_redeem_outcome(request).await;
+        match recorded {
+            false => assert_eq!(code(result.unwrap_err()), ErrorCode::AttestationNotRecorded),
+            true => assert_eq!(result.expect("a nested redemption").signatures.len(), 3),
+        }
     }
 }
 

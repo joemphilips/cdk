@@ -755,29 +755,93 @@ pub fn compute_numeric_payout(
     lo_bound: i64,
     hi_bound: i64,
 ) -> Result<(u64, u64), Error> {
+    let (hi_numerator, lo_numerator, denominator) =
+        numeric_payout_ratio(attested_value, lo_bound, hi_bound)?;
+
+    // Use u128 intermediate arithmetic for overflow safety. A numerator is at
+    // most the denominator, so each payout fits u64.
+    let amount_128 = u128::from(face_amount);
+    let denominator = u128::from(denominator);
+    let hi_payout = (amount_128 * u128::from(hi_numerator) / denominator) as u64;
+    let lo_payout = (amount_128 * u128::from(lo_numerator) / denominator) as u64;
+
+    Ok((hi_payout, lo_payout))
+}
+
+/// Exact payout ratios of a numeric condition (NUT-CTF-numeric), the ones that
+/// [`compute_numeric_payout`] applies.
+///
+/// The attested value is clamped to `[lo_bound, hi_bound]`. Returns
+/// `(hi_numerator, lo_numerator, denominator)`: `hi_payout_ratio` is
+/// `hi_numerator / denominator` and `lo_payout_ratio` is
+/// `lo_numerator / denominator`. The numerators sum to the denominator, which
+/// is positive.
+pub fn numeric_payout_ratio(
+    attested_value: i64,
+    lo_bound: i64,
+    hi_bound: i64,
+) -> Result<(u64, u64, u64), Error> {
     if lo_bound >= hi_bound {
         return Err(Error::InvalidNumericRange(format!(
             "lo_bound ({}) must be less than hi_bound ({})",
             lo_bound, hi_bound
         )));
     }
+    let clamped = attested_value.clamp(lo_bound, hi_bound);
+    // Each difference of two i64 values in this order is in [0, 2^64 - 1].
+    let difference = |high: i64, low: i64| {
+        u64::try_from(i128::from(high) - i128::from(low))
+            .map_err(|_| Error::PayoutCalculationOverflow)
+    };
+    Ok((
+        difference(clamped, lo_bound)?,
+        difference(hi_bound, clamped)?,
+        difference(hi_bound, lo_bound)?,
+    ))
+}
 
-    if attested_value <= lo_bound {
-        return Ok((0, face_amount));
+/// Payout of a nested token (NUT-CTF-split-merge): `floor(amount * r)`, where
+/// `r` is the product of `ratios`, each `(numerator, denominator)`.
+///
+/// The product is exact and rounds once. A ratio above 1 or with a zero
+/// denominator is rejected, so the payout never exceeds `amount`.
+pub fn compute_nested_payout(amount: u64, ratios: &[(u64, u64)]) -> Result<u64, Error> {
+    if ratios
+        .iter()
+        .any(|&(numerator, denominator)| denominator == 0 || numerator > denominator)
+    {
+        return Err(Error::PayoutCalculationOverflow);
     }
-    if attested_value >= hi_bound {
-        return Ok((face_amount, 0));
+    // Little-endian u64 limbs of amount * product(numerators). Each step fits
+    // u128: limb * numerator + carry <= (2^64 - 1) * 2^64.
+    let mut limbs = vec![amount];
+    for &(numerator, _) in ratios {
+        let mut carry = 0u128;
+        for limb in &mut limbs {
+            let product = u128::from(*limb) * u128::from(numerator) + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
+        if carry != 0 {
+            limbs.push(carry as u64);
+        }
     }
-
-    // Use u128 intermediate arithmetic for overflow safety
-    let numerator = (i128::from(attested_value) - i128::from(lo_bound)) as u128;
-    let denominator = (i128::from(hi_bound) - i128::from(lo_bound)) as u128;
-    let amount_128 = face_amount as u128;
-
-    let hi_payout = (amount_128 * numerator / denominator) as u64;
-    let lo_payout = (amount_128 * (denominator - numerator) / denominator) as u64;
-
-    Ok((hi_payout, lo_payout))
+    // Short division by each denominator. floor(floor(x / a) / b) equals
+    // floor(x / (a * b)), so this rounds once. The remainder stays below the
+    // denominator, so (remainder << 64) | limb fits u128.
+    for &(_, denominator) in ratios {
+        let denominator = u128::from(denominator);
+        let mut remainder = 0u128;
+        for limb in limbs.iter_mut().rev() {
+            let current = (remainder << 64) | u128::from(*limb);
+            *limb = (current / denominator) as u64;
+            remainder = current % denominator;
+        }
+    }
+    match limbs.split_first() {
+        Some((&payout, high)) if high.iter().all(|&limb| limb == 0) => Ok(payout),
+        _ => Err(Error::PayoutCalculationOverflow),
+    }
 }
 
 /// Compute outcome_collection_id using EC point operations.
@@ -1391,6 +1455,46 @@ mod tests {
         assert_eq!(hi, 1);
         assert_eq!(lo, 0);
         assert_eq!(hi + lo, 1);
+    }
+
+    #[test]
+    fn numeric_payout_ratio_agrees_with_numeric_payout() {
+        let bounds = [(0, 3), (0, 100000), (-7, 11), (i64::MIN, i64::MAX)];
+        let amounts = [0, 1, 3, 100, 12345, u64::MAX];
+        for (lo_bound, hi_bound) in bounds {
+            for value in [i64::MIN, lo_bound, -1, 0, 1, 2, 50000, hi_bound, i64::MAX] {
+                let (hi, lo, denominator) =
+                    numeric_payout_ratio(value, lo_bound, hi_bound).unwrap();
+                assert_eq!(hi + lo, denominator);
+                for amount in amounts {
+                    assert_eq!(
+                        compute_numeric_payout(amount, value, lo_bound, hi_bound).unwrap(),
+                        (
+                            compute_nested_payout(amount, &[(hi, denominator)]).unwrap(),
+                            compute_nested_payout(amount, &[(lo, denominator)]).unwrap(),
+                        ),
+                        "amount {amount}, value {value}, bounds [{lo_bound}, {hi_bound}]"
+                    );
+                }
+            }
+        }
+        assert!(numeric_payout_ratio(5, 3, 3).is_err());
+    }
+
+    #[test]
+    fn nested_payout_rejects_ratios_above_one() {
+        assert_eq!(compute_nested_payout(9, &[]).unwrap(), 9);
+        assert_eq!(compute_nested_payout(9, &[(1, 1), (0, 1)]).unwrap(), 0);
+        assert_eq!(
+            compute_nested_payout(u64::MAX, &[(u64::MAX, u64::MAX)]).unwrap(),
+            u64::MAX
+        );
+        for ratio in [(2, 1), (1, 0), (0, 0)] {
+            assert!(matches!(
+                compute_nested_payout(9, &[(1, 2), ratio]),
+                Err(Error::PayoutCalculationOverflow)
+            ));
+        }
     }
 
     #[test]
