@@ -1565,6 +1565,83 @@ mod tests {
         );
     }
 
+    /// The collection ID vectors of the NUT-CTF and NUT-CTF-split-merge test
+    /// files. The constants come from a separate implementation of the
+    /// protocol text (tagged hash, NUT-00 `hash_to_curve`, point addition).
+    #[test]
+    fn collection_ids_match_the_protocol_test_vectors() {
+        let bytes = |hex: &str| -> [u8; 32] { from_hex(hex).unwrap().try_into().unwrap() };
+        let root = |condition_id: &str, collection: &str| root_id(bytes(condition_id), collection);
+        let election = "a1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd";
+        let btc_price = "b2c3d4e5f67890123456789012345678901234567890123456789012345678ef";
+        let third = "8264d7b0373740ef0b372e4801c6c63b9228253f263d98bc51001d94757240a4";
+
+        for (condition_id, collection, expected) in [
+            (
+                "3a7f8d2e1b4c5a6f9e0d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f",
+                "YES",
+                "190ef5f2508f52eb1eaf6796ca894f1d37dc44279ef350ed73e563258e5be91d",
+            ),
+            (
+                "7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d",
+                "ALICE|BOB",
+                "cfff91bc00bc42678afcfb880f1952f8cd0f4a5a4843445e47329b2ef69305ea",
+            ),
+            (
+                election,
+                "YES",
+                "381e62445852a95248d3acc3ac80eec774d9646c913e399ee2d5f347b733ad44",
+            ),
+            (
+                election,
+                "PARTY_A",
+                "74a6ab5ca7d84a6b920d0359acdc60fa381e1ec52d1705f14c8abd85ed73f880",
+            ),
+            (
+                btc_price,
+                "UP",
+                "f040868cae811647c769354135c53267459ab741b2295cc0df095be6eb6b94bb",
+            ),
+            (
+                third,
+                "HI",
+                "dcec1d1a312f6d3353b59d711d6e80f3222c5f37f823208892c505deafe7d03f",
+            ),
+        ] {
+            assert_eq!(to_hex(&root(condition_id, collection)), expected);
+        }
+
+        let (party_a, up, hi) = (
+            root(election, "PARTY_A"),
+            root(btc_price, "UP"),
+            root(third, "HI"),
+        );
+        let two = compute_nested_collection_id(&[party_a, up]).unwrap();
+        assert_eq!(
+            to_hex(&two),
+            "bf87fef713fc73328fdf8ab69bef529c3c7d7c050f38b5f4ee8f81e3f7799b53"
+        );
+        let three = compute_nested_collection_id(&[party_a, up, hi]).unwrap();
+        assert_eq!(
+            to_hex(&three),
+            "18d7c1e98c35b48b38a04345ff9b276ef6997a8f68f03e7d0b857e4fd4b86b7d"
+        );
+        // The sum of the first two points has odd y. Adding the third point
+        // to the lift of their ID gives another value, which is not the ID.
+        let from_lift = compute_nested_collection_id(&[two, hi]).unwrap();
+        assert_eq!(
+            to_hex(&from_lift),
+            "d75bc43ba77dcc84f2b80915247200445ce3d123da059bc8bbe98672c8b71604"
+        );
+        assert_ne!(from_lift, three);
+
+        // The `joint_id` of a joint settlement over the first two conditions.
+        assert_eq!(
+            to_hex(&compute_joint_id(&[bytes(election), bytes(btc_price)])),
+            "e405718900f8a0ea33f6a8873cd9e17612810f60872f8b15e5c690e8b36d614e"
+        );
+    }
+
     #[test]
     fn nested_collection_id_rejects_invalid_input() {
         let a = root_id([0xa1; 32], "PARTY_A");
