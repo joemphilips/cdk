@@ -7,6 +7,7 @@
 //! on the `arbitrary` crate.
 
 pub mod arbitrary_ext;
+pub mod ctf_models;
 
 use cashu::nuts::nut10::{Kind, SecretData};
 use cashu::nuts::SpendingConditions;
