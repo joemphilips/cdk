@@ -1382,16 +1382,12 @@ async fn process_multi_party_ctf_convert(
         .and_then(|settings| settings.multi_party())
         .ok_or_else(multi_party_unavailable_response)?;
     // A body with `condition_ids` is a joint settlement and goes to its own
-    // strict decoder. A body that this form cannot read, such as one with a
+    // strict decoder, which also rejects a body that has `condition_id` as
+    // well (13041). A body that this form cannot read, such as one with a
     // repeated member, goes to the strict decoder of a settlement on one
     // condition, which rejects the member `condition_ids`.
-    let joint = match serde_json::from_slice::<CtfConvertForm>(payload) {
-        Ok(form) if form.condition_ids && form.condition_id => {
-            return Err(conditions_named_twice_response());
-        }
-        Ok(form) => form.condition_ids,
-        Err(_) => false,
-    };
+    let joint =
+        serde_json::from_slice::<CtfConvertForm>(payload).is_ok_and(|form| form.condition_ids);
     let limits = settings.structural_limits().map_err(|error| {
         tracing::error!("Invalid advertised multi-party CTF settings: {error}");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
