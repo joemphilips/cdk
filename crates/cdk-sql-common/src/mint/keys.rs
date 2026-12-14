@@ -381,10 +381,10 @@ where
         &self,
     ) -> Result<Vec<MintKeySetInfo>, Self::Err> {
         Ok(self
-            .query_conditional_keysets(None, None, None, None, None, false)
+            .query_conditional_keysets(None, None, None, None, None)
             .await?
             .into_iter()
-            .map(|(info, _)| info)
+            .map(|(info, _, _)| info)
             .collect())
     }
 }

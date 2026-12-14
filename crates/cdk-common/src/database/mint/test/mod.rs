@@ -483,6 +483,7 @@ macro_rules! mint_db_conditional_test {
             get_conditional_keyset_infos_preserve_rotated_rows,
             nested_conditional_keyset_round_trip,
             nested_conditional_keyset_rejects_invalid_components,
+            nested_conditional_keyset_ids_are_never_overwritten,
             get_conditional_keysets_since_includes_boundary,
             conditional_keyset_condition_filter_is_scoped_before_pagination,
             ctf_settlement_replay_round_trip,

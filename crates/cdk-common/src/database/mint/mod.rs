@@ -799,18 +799,35 @@ pub trait ConditionsTransaction {
     /// Add a stored condition in the current transaction.
     async fn add_condition(&mut self, condition: StoredCondition) -> Result<(), Self::Err>;
 
-    /// Add a conditional keyset row in the current transaction.
+    /// Add or update a root conditional keyset row in the current transaction.
+    /// It fails, and changes nothing, when the ID belongs to a nested keyset; it
+    /// never changes the depth of a row.
     async fn add_conditional_keyset(
         &mut self,
         keyset_info: MintKeySetInfo,
         created_at: u64,
     ) -> Result<(), Self::Err>;
 
+    /// Get the active conditional keyset, root or nested, of an outcome
+    /// collection ID, as [`ConditionsDatabase::get_conditional_keyset_by_collection_id`]
+    /// does, inside the current transaction.
+    async fn get_conditional_keyset_by_collection_id(
+        &mut self,
+        outcome_collection_id: &str,
+    ) -> Result<Option<StoredConditionalKeyset>, Self::Err>;
+
     /// Add a nested conditional keyset and its components in the current
     /// transaction. The row takes `nested_collection_id` as its
     /// `outcome_collection_id` and the first component as its condition and
-    /// outcome collection. Rejects fewer than two components, components not in
-    /// strictly ascending condition ID order, and unregistered conditions.
+    /// outcome collection. Rejects fewer than two components, a condition ID,
+    /// component collection ID or `nested_collection_id` that is not 64
+    /// lowercase hexadecimal characters, components not in strictly ascending
+    /// condition ID order, unregistered conditions, and a keyset ID that
+    /// exists: the row is inserted, never updated.
+    ///
+    /// The caller MUST roll back the transaction on any error. A failed
+    /// statement aborts a PostgreSQL transaction but not a SQLite one, so a
+    /// commit after an error could keep a partial write.
     async fn add_nested_conditional_keyset(
         &mut self,
         keyset_info: MintKeySetInfo,
@@ -864,6 +881,8 @@ pub trait ConditionsDatabase {
     ) -> Result<HashMap<String, HashMap<String, Id>>, Self::Err>;
 
     /// Read conditional keysets strictly after a registration timestamp and identifier.
+    /// A nested keyset has its `components` and no `condition_id` or
+    /// `outcome_collection`.
     async fn get_conditional_keyset_infos_page(
         &self,
         since: Option<u64>,
@@ -872,7 +891,8 @@ pub trait ConditionsDatabase {
         after: Option<&(u64, String)>,
     ) -> Result<Vec<cashu::nuts::nut_ctf::ConditionalKeySetInfo>, Self::Err>;
 
-    /// Read conditional keysets with an optional exact condition filter.
+    /// Read conditional keysets with an optional exact condition filter. The
+    /// filter selects a nested keyset for each of its conditions.
     /// Backends that do not implement condition-scoped paging keep supporting
     /// legacy unscoped requests and fail closed for scoped requests.
     async fn get_conditional_keyset_infos_page_with_condition(
@@ -930,6 +950,11 @@ pub trait ConditionsDatabase {
 
     /// Get condition info for a specific keyset ID
     /// Returns (condition_id, outcome_collection, outcome_collection_id) if this is a conditional keyset
+    ///
+    /// For a nested keyset it returns the condition and outcome collection of
+    /// its first component with the nested collection ID. That is not "the
+    /// condition" of the keyset: a nested keyset belongs to no single condition.
+    /// Use [`Self::get_conditional_keyset_components`] to read its components.
     async fn get_condition_for_keyset(
         &self,
         keyset_id: &Id,
