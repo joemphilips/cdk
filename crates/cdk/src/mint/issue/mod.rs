@@ -730,6 +730,25 @@ impl Mint {
                 })?
                 .amount;
 
+            // A mint quote pays for collateral only. A conditional keyset has the
+            // collateral unit, so the unit check below does not refuse it.
+            #[cfg(feature = "conditional-tokens")]
+            for keyset_id in input
+                .outputs()
+                .iter()
+                .map(|output| output.keyset_id)
+                .collect::<std::collections::HashSet<_>>()
+            {
+                if self
+                    .localstore
+                    .get_condition_for_keyset(&keyset_id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::OutputsMustUseRegularKeyset);
+                }
+            }
+
             // Fetch all quotes
             let mut quote_map = std::collections::HashMap::new();
             for quote_id in &quote_ids {
@@ -2176,5 +2195,98 @@ mod batch_mint_tests {
             result.unwrap_err(),
             Error::UnsupportedPaymentMethod
         ));
+    }
+
+    /// A conditional keyset has the collateral unit, so the unit check alone
+    /// does not stop a paid quote from minting conditional assets.
+    #[cfg(all(feature = "conditional-tokens", feature = "test-utils"))]
+    #[tokio::test]
+    async fn mint_refuses_conditional_keyset_outputs_before_issuance() {
+        use cdk_common::nuts::nut_ctf::test_helpers::{
+            create_test_announcement, create_test_oracle,
+        };
+        use cdk_common::nuts::nut_ctf::{
+            NutCtfSettings, RegisterConditionRequest, RegistrationFeeSetting,
+        };
+
+        // The paid-quote helper uses a fixed payment ID, so each case needs its own mint.
+        for batch in [false, true] {
+            let mint = create_test_mint().await;
+            configure_nut29(&mint, None, Some(vec!["onchain".to_string()])).await;
+            let mut info = mint.mint_info().await.unwrap();
+            info.nuts.nut_ctf = Some(NutCtfSettings {
+                registration_fees: vec![RegistrationFeeSetting {
+                    unit: "sat".to_string(),
+                    registration_fee_base: 0,
+                    registration_fee_per_keyset: 0,
+                }],
+                ..NutCtfSettings::default()
+            });
+            mint.set_mint_info(info).await.unwrap();
+            let (_, announcement) =
+                create_test_announcement(&create_test_oracle(), &["YES", "NO"], "mint-guard");
+            let condition = mint
+                .register_condition(RegisterConditionRequest {
+                    threshold: 1,
+                    tags: vec![],
+                    announcements: vec![announcement],
+                    collateral: Some("sat".to_string()),
+                    outcome_collections: Some(vec!["YES".to_string(), "NO".to_string()]),
+                    fee: None,
+                    outputs: None,
+                    condition_type: "enum".to_string(),
+                    lo_bound: None,
+                    hi_bound: None,
+                    precision: None,
+                })
+                .await
+                .unwrap();
+
+            let quote = add_paid_onchain_mint_quote(&mint, 64).await;
+            // One output of 64 in the regular keyset; the refused request moves it.
+            let regular = mint_request_for_amount(&mint, quote.clone(), 64);
+            let mut conditional = regular.clone();
+            conditional.outputs[0].keyset_id = condition.keysets["YES"];
+            let input = |request: MintRequest<QuoteId>| {
+                if !batch {
+                    return crate::mint::MintInput::Single(request);
+                }
+                crate::mint::MintInput::Batch(BatchMintRequest {
+                    quotes: vec![request.quote],
+                    quote_amounts: Some(vec![Amount::from(64)]),
+                    outputs: request.outputs,
+                    signatures: None,
+                })
+            };
+            let blinded: Vec<_> = regular.outputs.iter().map(|o| o.blinded_secret).collect();
+            let stored_quote = || async {
+                mint.localstore()
+                    .get_mint_quote(&quote)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+
+            let sign_attempts = mint.blind_sign_attempts();
+            let err = mint
+                .process_mint_request(input(conditional))
+                .await
+                .expect_err("conditional output must be refused");
+            assert!(
+                matches!(err, Error::OutputsMustUseRegularKeyset),
+                "batch={batch}: {err:?}"
+            );
+            let refused = stored_quote().await;
+            assert_eq!(refused.state(), MintQuoteState::Paid);
+            assert_eq!(refused.amount_issued().value(), 0);
+            assert_eq!(refused.last_checked(), 0);
+            assert_eq!(mint.blind_sign_attempts(), sign_attempts);
+            let signatures = mint.localstore().get_blind_signatures(&blinded).await;
+            assert!(signatures.unwrap().iter().all(Option::is_none));
+
+            let response = mint.process_mint_request(input(regular)).await.unwrap();
+            assert_eq!(response.signatures.len(), 1);
+            assert_eq!(stored_quote().await.amount_issued().value(), 64);
+        }
     }
 }
