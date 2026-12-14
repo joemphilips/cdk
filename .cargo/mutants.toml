@@ -176,4 +176,12 @@ exclude_re = [
 
     # MeltMethodSettingsVisitor::expecting - just a diagnostic string for deserialization errors
     "crates/cashu/src/nuts/nut05.rs:.*MeltMethodSettingsVisitor.*expecting",
+
+    # compute_nested_payout short division: `remainder << 64` has no bit below
+    # bit 64 and the limb has none above it, so OR and XOR give the same value.
+    "crates/cashu/src/nuts/nut_ctf/mod.rs:.*replace \\| with \\^ in compute_nested_payout",
+
+    # compute_nested_payout result guard: a ratio above one is rejected first,
+    # so the quotient is at most the amount and its high limbs are always zero.
+    "crates/cashu/src/nuts/nut_ctf/mod.rs:.*replace match guard high\\.iter\\(\\)\\.all\\(.*\\) with true in compute_nested_payout",
 ]

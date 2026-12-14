@@ -1499,6 +1499,14 @@ fn joint_digests_have_independent_vectors() {
             .request_digest()
             .expect("digest")
     );
+    // Computed by an independent script for the NUT-CTF-settle test file.
+    assert_eq!(
+        joint_request(&["11", "33"])
+            .request_digest()
+            .expect("digest")
+            .to_string(),
+        "139e69f9879230d852fbc2bf9acd18efd60cde4b2d63c3c760bce5beac5ea614"
+    );
 }
 
 #[test]
@@ -1534,6 +1542,155 @@ fn joint_coordinator_signature_commits_to_the_condition_list() {
             forged.settlement().verify_coordinator_authentication(),
             Err(Error::CoordinatorAuthentication)
         );
+    }
+}
+
+#[derive(Debug)]
+struct JointCase {
+    condition_ids: Value,
+    condition_id: Option<Value>,
+    zero_parent: bool,
+    signed: bool,
+}
+
+/// `decode` accepts a body with valid participants exactly when
+/// `condition_ids` is two or more wire IDs in strictly ascending byte order,
+/// at most 255 (the largest `max_depth`), and `condition_id` is absent.
+#[test]
+fn joint_request_decode_is_the_protocol_predicate() {
+    use crate::nuts::nut_ctf::compute_joint_id;
+    use crate::nuts::nut_ctf::property_tests::{
+        check, draw_id_list, model_condition_ids, model_decode, model_joint_id,
+    };
+    use bitcoin::secp256k1::rand::Rng;
+
+    let limits = CtfSettlementLimits {
+        max_request_bytes: 64 * 1024,
+        ..limits()
+    };
+    let template = joint_request(&["11", "22"]);
+    let participants =
+        serde_json::to_value(&template).expect("joint request")["participants"].clone();
+    let signature = coordinator_signature(CanonicalHash::from_bytes([7; 32]));
+    check(
+        101,
+        500,
+        |rng| {
+            let ids = draw_id_list(rng);
+            let condition_ids = match rng.gen_range(0..12) {
+                0 => Value::Null,
+                1 => json!(ids.first()),
+                2 => json!({ "ids": ids }),
+                3 if !ids.is_empty() => {
+                    let mut values = ids.iter().map(|id| json!(id)).collect::<Vec<_>>();
+                    let at = rng.gen_range(0..values.len());
+                    values[at] =
+                        [json!(null), json!(7), json!([ids[at]])][rng.gen_range(0..3)].clone();
+                    Value::Array(values)
+                }
+                _ => json!(ids),
+            };
+            let condition_id = match rng.gen_range(0..8) {
+                0 => Some(json!("11".repeat(32))),
+                1 => Some(Value::Null),
+                _ => None,
+            };
+            JointCase {
+                condition_ids,
+                condition_id,
+                zero_parent: rng.gen(),
+                signed: rng.gen(),
+            }
+        },
+        |case| {
+            let mut body =
+                json!({"condition_ids": case.condition_ids, "participants": participants});
+            if let Some(condition_id) = &case.condition_id {
+                body["condition_id"] = condition_id.clone();
+            }
+            if case.zero_parent {
+                body["parent_collection_id"] = json!("00".repeat(32));
+            }
+            if case.signed {
+                body["coordinator_sig"] = json!(signature.to_string());
+            }
+            let decoded =
+                CtfJointSettlementRequest::decode(&serde_json::to_vec(&body).unwrap(), limits);
+
+            let list = case.condition_ids.as_array();
+            let texts = list.and_then(|list| {
+                list.iter()
+                    .map(|id| id.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+            });
+            let ids = match texts {
+                _ if list.is_some_and(|list| list.len() > 255) => {
+                    return assert_eq!(decoded, Err(Error::TooManyConditions));
+                }
+                Some(ids) if case.condition_id.is_none() && model_condition_ids(&ids) => ids
+                    .iter()
+                    .map(|id| model_decode(id).unwrap().try_into().unwrap())
+                    .collect::<Vec<[u8; 32]>>(),
+                _ => return assert_eq!(decoded, Err(Error::InvalidConditionIds)),
+            };
+            let request = decoded.expect("valid joint request");
+            let listed = request.condition_ids().iter().map(|id| id.to_bytes());
+            assert_eq!(listed.collect::<Vec<_>>(), ids);
+            let joint_id = CanonicalHash::from_bytes(model_joint_id(&ids));
+            assert_eq!(request.joint_id(), joint_id);
+            assert_eq!(compute_joint_id(&ids), joint_id.to_bytes());
+            // The digests are those of a settlement on the condition `joint_id`.
+            let single = CtfSettlementRequest {
+                condition_id: joint_id,
+                parent_collection_id: CanonicalHash::from_bytes([0; 32]),
+                participants: template.settlement().participants.clone(),
+                coordinator_sig: case.signed.then_some(signature),
+            };
+            assert_eq!(request.settlement(), &single);
+            assert_eq!(request.request_digest(), single.request_digest());
+            assert_eq!(request.coordinator_digest(), single.coordinator_digest());
+            let encoded = serde_json::to_vec(&request).expect("serializable");
+            assert_eq!(
+                CtfJointSettlementRequest::decode(&encoded, limits),
+                Ok(request)
+            );
+        },
+    );
+    // The longest list decodes, and one more ID is too many.
+    let ids = (0..=255u8)
+        .map(|byte| format!("{byte:02x}").repeat(32))
+        .collect::<Vec<_>>();
+    for (count, expected) in [(255, Ok(255)), (256, Err(Error::TooManyConditions))] {
+        let body = json!({"condition_ids": &ids[..count], "participants": participants});
+        let decoded =
+            CtfJointSettlementRequest::decode(&serde_json::to_vec(&body).unwrap(), limits);
+        assert_eq!(
+            decoded.map(|request| request.condition_ids().len()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn joint_request_debug_shows_counts_only() {
+    assert_eq!(
+        format!("{:?}", joint_request(&["11", "22", "33"])),
+        "CtfJointSettlementRequest { condition_count: 3, participant_count: 2 }"
+    );
+}
+
+/// A length-prefixed format such as CBOR writes the field count that the
+/// serializer declares, so it must be the number of fields written.
+#[test]
+fn joint_request_declares_the_fields_that_it_writes() {
+    let unsigned = joint_request(&["11", "22"]);
+    let signature = coordinator_signature(CanonicalHash::from_bytes([7; 32]));
+    let signed = unsigned.clone().with_coordinator_sig(Some(signature));
+    for (request, fields) in [(unsigned, 2), (signed, 3)] {
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&request, &mut cbor).expect("CBOR");
+        let value: ciborium::Value = ciborium::from_reader(cbor.as_slice()).expect("CBOR");
+        assert_eq!(value.as_map().map(Vec::len), Some(fields));
     }
 }
 
