@@ -1,8 +1,7 @@
 //! Fail-closed guards for nested keysets (NUT-CTF-split-merge).
 //!
-//! No route creates a nested keyset yet. These tests store one as a later
-//! registration will and check that no operation on one condition treats it as
-//! a root keyset of one of its components.
+//! These tests store a nested keyset directly and check that no operation on
+//! one condition treats it as a root keyset of one of its components.
 
 use cdk_common::melt::MeltQuoteRequest;
 use cdk_common::nuts::nut_ctf::{compute_nested_collection_id, from_hex, to_hex, NestedComponent};
