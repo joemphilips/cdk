@@ -25,6 +25,9 @@ pub use settlement::{
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_helpers;
 
+#[cfg(test)]
+mod property_tests;
+
 /// NUT-CTF Error
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1640,6 +1643,15 @@ mod tests {
         assert_eq!(
             to_hex(&compute_joint_id(&[bytes(election), bytes(btc_price)])),
             "e405718900f8a0ea33f6a8873cd9e17612810f60872f8b15e5c690e8b36d614e"
+        );
+        // Over three conditions, in ascending order (NUT-CTF-settle test file).
+        assert_eq!(
+            to_hex(&compute_joint_id(&[
+                bytes(third),
+                bytes(election),
+                bytes(btc_price)
+            ])),
+            "5d197fd7738b726021f88722bf633db2a82059c26b2db07c57be5f54c2e78732"
         );
     }
 
