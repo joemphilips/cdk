@@ -5,8 +5,8 @@
 //! a root keyset of one of its components.
 
 use cdk_common::melt::MeltQuoteRequest;
-use cdk_common::nuts::nut_ctf::NestedComponent;
-use cdk_common::nuts::{MeltQuoteBolt11Request, MeltRequest, Proofs};
+use cdk_common::nuts::nut_ctf::{compute_nested_collection_id, from_hex, to_hex, NestedComponent};
+use cdk_common::nuts::{BlindedMessage, MeltQuoteBolt11Request, MeltRequest, Proofs};
 use cdk_fake_wallet::{create_fake_invoice, FakeInvoiceDescription};
 
 use super::*;
@@ -91,7 +91,51 @@ pub(super) async fn store_nested_keyset(mint: &Mint, mut components: Vec<NestedC
     prepared.info.id
 }
 
-/// Sign nested proofs directly; no operation issues them yet.
+/// Store a keyset whose signing keys and ID are derived for `derived` under
+/// rows that describe `stored`, a collection without a keyset. The rows are
+/// consistent with each other: only the keyset ID tells that they belong to
+/// another keyset.
+pub(super) async fn store_mismatched_keyset(
+    mint: &Mint,
+    mut derived: Vec<NestedComponent>,
+    mut stored: Vec<NestedComponent>,
+) -> Id {
+    derived.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
+    stored.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
+    let (prepared, _) = mint
+        .prepare_nested_keyset(CurrencyUnit::Sat, derived)
+        .await
+        .unwrap();
+    let stored_ids = stored
+        .iter()
+        .map(|component| {
+            let id = from_hex(&component.outcome_collection_id).unwrap();
+            id.try_into().unwrap()
+        })
+        .collect::<Vec<[u8; 32]>>();
+    let stored_id = to_hex(&compute_nested_collection_id(&stored_ids).unwrap());
+
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    tx.acquire_conditional_keyset_write_lock().await.unwrap();
+    tx.add_nested_conditional_keyset(prepared.info.clone(), &stored_id, &stored, unix_time())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    mint.refresh_registered_keysets().await.unwrap();
+    prepared.info.id
+}
+
+/// One bare settlement record with its inputs in canonical order.
+fn bare_record(mut inputs: Proofs, outputs: Vec<BlindedMessage>) -> CtfSettlementParticipant {
+    inputs.sort_by_key(|proof| (proof.keyset_id.to_string(), proof.secret.to_string()));
+    CtfSettlementParticipant {
+        inputs,
+        outputs,
+        mode: ParticipantMode::Standard,
+    }
+}
+
+/// Sign proofs of a conditional keyset directly, root or nested.
 pub(super) async fn nested_proofs(mint: &Mint, nested: Id, amount: u64) -> Proofs {
     let (outputs, premint) = create_premint(mint, nested, Amount::from(amount));
     let signatures = mint.signatory.blind_sign(outputs).await.unwrap();
@@ -123,40 +167,53 @@ async fn max_depth_defaults_to_one_and_follows_the_mint_info() {
 async fn convert_rejects_nested_keyset_on_either_side() {
     let mint = nested_test_mint().await;
     let fixture = nested_fixture(&mint).await;
+    let regular = get_regular_keyset_id(&mint);
     // The first component's condition is the one in the keyset row.
     for (condition_id, keysets) in &fixture.conditions {
-        let output_side = CtfConvertRequest {
-            condition_id: condition_id.clone(),
-            parent_collection_id: None,
-            inputs: HashMap::from([("*".to_string(), regular_proofs(&mint, 9).await)]),
-            outputs: HashMap::from([
-                (
-                    "YES".to_string(),
-                    create_premint(&mint, fixture.nested, Amount::from(8)).0,
-                ),
-                (
-                    "NO".to_string(),
-                    create_premint(&mint, keysets["NO"], Amount::from(8)).0,
-                ),
-            ]),
-        };
-        let error = mint.process_ctf_convert(output_side).await.unwrap_err();
-        assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
-
-        let input_side = CtfConvertRequest {
-            condition_id: condition_id.clone(),
-            parent_collection_id: None,
-            inputs: HashMap::from([(
-                "YES".to_string(),
-                nested_proofs(&mint, fixture.nested, 8).await,
-            )]),
-            outputs: HashMap::from([(
-                "YES".to_string(),
-                create_premint(&mint, keysets["YES"], Amount::from(7)).0,
-            )]),
-        };
-        let error = mint.process_ctf_convert(input_side).await.unwrap_err();
-        assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
+        // A split and a merge commit with the root keyset of YES. The same
+        // requests with the nested keyset in its place conserve value if the
+        // mint takes it for that root keyset, so only the guard rejects them.
+        for yes in [keysets["YES"], fixture.nested] {
+            let split = CtfConvertRequest {
+                condition_id: condition_id.clone(),
+                parent_collection_id: None,
+                inputs: HashMap::from([("*".to_string(), regular_proofs(&mint, 9).await)]),
+                outputs: HashMap::from([
+                    (
+                        "YES".to_string(),
+                        create_premint(&mint, yes, Amount::from(8)).0,
+                    ),
+                    (
+                        "NO".to_string(),
+                        create_premint(&mint, keysets["NO"], Amount::from(8)).0,
+                    ),
+                ]),
+            };
+            let merge = CtfConvertRequest {
+                condition_id: condition_id.clone(),
+                parent_collection_id: None,
+                inputs: HashMap::from([
+                    ("YES".to_string(), nested_proofs(&mint, yes, 8).await),
+                    (
+                        "NO".to_string(),
+                        nested_proofs(&mint, keysets["NO"], 8).await,
+                    ),
+                ]),
+                outputs: HashMap::from([(
+                    "*".to_string(),
+                    create_premint(&mint, regular, Amount::from(7)).0,
+                )]),
+            };
+            for (name, request) in [("split", split), ("merge", merge)] {
+                let result = mint.process_ctf_convert(request).await;
+                if yes == fixture.nested {
+                    let error = result.expect_err(name);
+                    assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
+                } else {
+                    result.expect(name);
+                }
+            }
+        }
     }
 }
 
@@ -164,41 +221,54 @@ async fn convert_rejects_nested_keyset_on_either_side() {
 async fn settlement_rejects_nested_keyset_like_another_condition() {
     let mint = nested_test_mint().await;
     let fixture = nested_fixture(&mint).await;
+    let regular = get_regular_keyset_id(&mint);
     for (condition_id, keysets) in &fixture.conditions {
-        for nested_input in [false, true] {
-            let nested_participant = CtfSettlementParticipant {
-                inputs: if nested_input {
-                    nested_proofs(&mint, fixture.nested, 8).await
-                } else {
-                    regular_proofs(&mint, 8).await
-                },
-                outputs: create_premint(&mint, fixture.nested, Amount::from(8)).0,
-                mode: ParticipantMode::Standard,
-            };
-            let root_participant = CtfSettlementParticipant {
-                inputs: regular_proofs(&mint, 8).await,
-                outputs: create_premint(&mint, keysets["NO"], Amount::from(8)).0,
-                mode: ParticipantMode::Standard,
-            };
-            // One proof per participant keeps each input list in canonical order.
-            let mut participants = vec![nested_participant, root_participant];
-            canonicalize_settlement_participants(&mut participants);
-            let request = CtfSettlementRequest {
-                condition_id: CanonicalHash::parse(condition_id, "condition_id").unwrap(),
-                parent_collection_id: CanonicalHash::from_bytes([0; 32]),
-                participants,
-                coordinator_sig: None,
-            };
-            let result = mint
-                .process_ctf_settlement(&request, settlement_settings(), unix_time())
-                .await;
-            assert!(
-                matches!(
-                    result,
-                    Err(CtfSettlementError::Mint(Error::OutputsMustUseRegularKeyset))
+        // As in the convert test: each settlement commits with the root
+        // keyset of YES, and has the nested keyset on one side only.
+        for yes in [keysets["YES"], fixture.nested] {
+            let issue = vec![
+                bare_record(
+                    regular_proofs(&mint, 5).await,
+                    create_premint(&mint, yes, Amount::from(8)).0,
                 ),
-                "nested input {nested_input}: {result:?}"
-            );
+                bare_record(
+                    regular_proofs(&mint, 4).await,
+                    create_premint(&mint, keysets["NO"], Amount::from(8)).0,
+                ),
+            ];
+            let merge = vec![
+                bare_record(
+                    nested_proofs(&mint, yes, 8).await,
+                    create_premint(&mint, regular, Amount::from(3)).0,
+                ),
+                bare_record(
+                    nested_proofs(&mint, keysets["NO"], 8).await,
+                    create_premint(&mint, regular, Amount::from(4)).0,
+                ),
+            ];
+            for (name, mut participants) in [("issue", issue), ("merge", merge)] {
+                canonicalize_settlement_participants(&mut participants);
+                let request = CtfSettlementRequest {
+                    condition_id: CanonicalHash::parse(condition_id, "condition_id").unwrap(),
+                    parent_collection_id: CanonicalHash::from_bytes([0; 32]),
+                    participants,
+                    coordinator_sig: None,
+                };
+                let result = mint
+                    .process_ctf_settlement(&request, settlement_settings(), unix_time())
+                    .await;
+                if yes == fixture.nested {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(CtfSettlementError::Mint(Error::OutputsMustUseRegularKeyset))
+                        ),
+                        "{name}: {result:?}"
+                    );
+                } else {
+                    result.expect(name);
+                }
+            }
         }
     }
 }

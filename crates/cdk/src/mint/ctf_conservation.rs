@@ -473,9 +473,11 @@ impl<'a> JointCoverageResolver<'a> {
             .get_conditional_keyset_components(keyset)
             .await?
         else {
+            // A regular keyset has no collection ID, so any other key differs
+            // from it (13041).
             return match key {
                 "*" => self.cover(&[]),
-                _ => Err(Error::OutputsMustUseRegularKeyset),
+                _ => Err(Error::ConvertPayoffFeeViolation),
             };
         };
         if key == "*" {
@@ -506,7 +508,9 @@ impl<'a> JointCoverageResolver<'a> {
             _ => compute_nested_collection_id(&component_ids)
                 .map_err(|_| Error::ConvertPayoffFeeViolation)?,
         };
-        if to_hex(&recomputed_id) != stored_id {
+        if to_hex(&recomputed_id) != stored_id
+            || (components.len() > 1 && !self.mint.nested_keyset_id_matches(keyset, &components))
+        {
             return Err(Error::ConvertPayoffFeeViolation);
         }
         self.cover(&components)

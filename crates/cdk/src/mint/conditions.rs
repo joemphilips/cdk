@@ -71,18 +71,23 @@ pub(crate) struct NestedKeysetPlan {
 }
 
 impl Mint {
-    /// Validate and parse the announcements of a request and compute its
-    /// condition ID (NUT-CTF registration steps 1 and 2).
-    fn requested_condition(
-        &self,
-        request: &RegisterConditionRequest,
-    ) -> Result<RequestedCondition, Error> {
+    fn check_announcement_count(request: &RegisterConditionRequest) -> Result<(), Error> {
         if request.announcements.is_empty() || request.announcements.len() > MAX_ANNOUNCEMENTS {
             return Err(Error::Custom(format!(
                 "Number of announcements must be between 1 and {}",
                 MAX_ANNOUNCEMENTS
             )));
         }
+        Ok(())
+    }
+
+    /// Validate and parse the announcements of a request and compute its
+    /// condition ID (NUT-CTF registration steps 1 and 2).
+    fn requested_condition(
+        &self,
+        request: &RegisterConditionRequest,
+    ) -> Result<RequestedCondition, Error> {
+        Self::check_announcement_count(request)?;
         for ann_hex in &request.announcements {
             if ann_hex.len() > MAX_ANNOUNCEMENT_HEX_LENGTH {
                 return Err(Error::Custom(format!(
@@ -231,6 +236,7 @@ impl Mint {
         }
 
         // 0. Input size validation
+        Self::check_announcement_count(&request)?;
         let tags_json = serde_json::to_string(&request.tags)?;
         if tags_json.len() > MAX_TAGS_JSON_LENGTH {
             return Err(Error::Custom(format!(
@@ -826,6 +832,46 @@ impl Mint {
         Ok(settings.map_or(1, |settings| usize::from(settings.max_depth())))
     }
 
+    /// Whether the ID of a loaded keyset is the one derived from its signing
+    /// keys and `components` (NUT-CTF-split-merge, Nested Keysets). Stored
+    /// components that describe another keyset fail here, even when they are
+    /// consistent with each other.
+    pub(super) fn nested_keyset_id_matches(
+        &self,
+        keyset_id: &Id,
+        components: &[NestedComponent],
+    ) -> bool {
+        let snapshot = self.keysets.load();
+        let Some(keyset) = snapshot.iter().find(|keyset| &keyset.id == keyset_id) else {
+            return false;
+        };
+        let pairs = components
+            .iter()
+            .map(|c| (c.condition_id.as_str(), c.outcome_collection_id.as_str()))
+            .collect::<Vec<_>>();
+        Id::v2_from_data_nested(
+            &keyset.keys,
+            &keyset.unit,
+            keyset.input_fee_ppk,
+            keyset.final_expiry,
+            &pairs,
+        ) == *keyset_id
+    }
+
+    /// [`Self::nested_keyset_id_matches`] for a keyset read from the database.
+    /// Another request or another instance may have stored it since this
+    /// instance last loaded its keysets, so load them again when it is absent.
+    async fn stored_nested_keyset_id_matches(
+        &self,
+        keyset_id: &Id,
+        components: &[NestedComponent],
+    ) -> Result<bool, Error> {
+        if self.get_keyset_info(keyset_id).is_none() {
+            self.refresh_registered_keysets().await?;
+        }
+        Ok(self.nested_keyset_id_matches(keyset_id, components))
+    }
+
     /// Denominations and input fee of a new conditional keyset of `unit`: the
     /// fee of the one active regular keyset of that unit.
     fn conditional_keyset_terms(&self, unit: &CurrencyUnit) -> Result<(Vec<u64>, u64), Error> {
@@ -927,6 +973,10 @@ impl Mint {
             .any(|component| component.condition_id == condition.condition_id)
             || stored.collateral.as_ref() != Some(&parent.unit)
             || parent.depth >= max_depth
+            || (parent.depth > 1
+                && !self
+                    .stored_nested_keyset_id_matches(&parent.keyset_id, &parent.components)
+                    .await?)
         {
             return Err(Error::InvalidParentCollectionOrDepth);
         }
@@ -1002,7 +1052,12 @@ impl Mint {
         }
 
         // Step 5: the per-keyset fee for each keyset to create, no base fee.
-        let required_fee = self.registration_fee(missing.len(), &unit, false).await?;
+        // Existing keysets are returned also when the mint no longer has a
+        // fee setting for the unit.
+        let required_fee = match missing.is_empty() {
+            true => 0,
+            false => self.registration_fee(missing.len(), &unit, false).await?,
+        };
         let fee = match required_fee {
             0 => None,
             _ => Some(
@@ -1050,7 +1105,14 @@ impl Mint {
             .await?
         {
             None => Ok(None),
-            Some(keyset) if &keyset.unit == unit && keyset.components == components => {
+            Some(keyset)
+                if &keyset.unit == unit
+                    && keyset.components == components
+                    && (components.len() == 1
+                        || self
+                            .stored_nested_keyset_id_matches(&keyset.keyset_id, components)
+                            .await?) =>
+            {
                 Ok(Some(keyset.keyset_id))
             }
             Some(_) => Err(Error::UnknownKeySet),
@@ -1448,6 +1510,19 @@ mod tests {
         let result = mint.register_condition(request).await;
         assert!(matches!(result, Err(Error::Custom(message))
             if message == "Tags JSON exceeds maximum length of 16384"));
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn registration_reports_the_announcement_count_before_the_tags() {
+        let mint = mint_with_registration_fee(0, 0).await;
+        let mut request = metadata_boundary_request(String::new());
+        request.announcements.clear();
+        request.tags = vec![Vec::new()];
+
+        let result = mint.register_condition(request).await;
+        assert!(matches!(result, Err(Error::Custom(message))
+            if message == "Number of announcements must be between 1 and 32"));
     }
 
     #[cfg(feature = "test-utils")]

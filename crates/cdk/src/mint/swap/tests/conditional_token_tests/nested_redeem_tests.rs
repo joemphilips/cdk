@@ -11,7 +11,8 @@ use cdk_common::nuts::{MeltQuoteBolt11Request, MeltRequest, Proofs};
 use cdk_fake_wallet::{create_fake_invoice, FakeInvoiceDescription};
 
 use super::nested_tests::{
-    code, nested_fixture, nested_proofs, nested_test_mint, root_component, store_nested_keyset,
+    code, nested_fixture, nested_proofs, nested_test_mint, root_component, store_mismatched_keyset,
+    store_nested_keyset,
 };
 use super::*;
 
@@ -374,6 +375,34 @@ async fn nested_redeem_recomputes_the_stored_identity() {
     let honest = store_nested_keyset(&mint, components).await;
 
     for (input, output) in [(lying, regular), (misnamed, regular), (honest, misnamed)] {
+        assert_eq!(
+            rejection(&mint, input, output).await,
+            ErrorCode::OutputsMustUseRegularKeyset
+        );
+    }
+    assert_payout(&mint, honest, 8, regular, 8).await;
+}
+
+#[tokio::test]
+async fn nested_redeem_rejects_a_keyset_derived_for_other_components() {
+    let mint = nested_test_mint().await;
+    let mut components = Vec::new();
+    for event in ["derived-a", "derived-b", "derived-c"] {
+        let (condition_id, keysets) =
+            register_test_condition_with_event(&mint, &["YES", "NO"], None, event).await;
+        components.push(root_component(&mint, &keysets["YES"]).await);
+        attest(&mint, &condition_id, &yes()).await;
+    }
+    let regular = get_regular_keyset_id(&mint);
+
+    // The signing keys of a∧b under rows that describe a∧c. Every stored ID
+    // agrees with every other, and every condition has the result YES.
+    let described = vec![components[0].clone(), components[2].clone()];
+    let mismatched = store_mismatched_keyset(&mint, components[..2].to_vec(), described).await;
+    let honest = store_nested_keyset(&mint, components).await;
+
+    // As the input keyset, and as the output keyset that would remove b.
+    for (input, output) in [(mismatched, regular), (honest, mismatched)] {
         assert_eq!(
             rejection(&mint, input, output).await,
             ErrorCode::OutputsMustUseRegularKeyset

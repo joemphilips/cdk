@@ -257,6 +257,18 @@ async fn nested_creation_charges_the_per_keyset_fee_for_new_keysets_only() {
     );
     assert!(repeated.change.is_none() && other_side.change.is_none());
     assert!(unspent(&mint, &unused).await);
+
+    // The existing keysets are returned also after the mint has dropped the
+    // fee setting of their unit. A new keyset then has no fee to pay.
+    let mut mint_info = mint.mint_info().await.unwrap();
+    mint_info.nuts.nut_ctf = Some(NutCtfSettings::default());
+    mint.set_mint_info(mint_info).await.unwrap();
+    let hi = collection_id(&mint, &c_roots["HI"]).await;
+    let existing = mint.register_condition(nested(&e_request, &hi, None)).await;
+    assert_eq!(existing.unwrap().keysets, created.keysets);
+    let new = nested(&c_request, &party_a, Some(&["LO"]));
+    let error = mint.register_condition(new).await.unwrap_err();
+    assert_eq!(code(error), ErrorCode::UnsupportedCollateralUnit);
 }
 
 #[tokio::test]
