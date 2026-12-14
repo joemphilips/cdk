@@ -1,18 +1,22 @@
 //! Reusable CTF keyset coverage and per-outcome conservation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cdk_common::mint::{MintKeySetInfo, StoredCondition};
 use cdk_common::nuts::nut00::{BlindedMessage, Proof};
 use cdk_common::nuts::nut02::Id;
 use cdk_common::nuts::nut_ctf::{
-    canonical_outcome_collection, compute_outcome_collection_id, from_hex,
-    parse_outcome_collection, to_hex, ZERO_COLLECTION_ID,
+    canonical_outcome_collection, compute_nested_collection_id, compute_outcome_collection_id,
+    from_hex, parse_outcome_collection, to_hex, NestedComponent, ZERO_COLLECTION_ID,
 };
 use cdk_common::CurrencyUnit;
 
 use super::Mint;
 use crate::Error;
+
+/// Largest number of joint outcomes in a joint convert. Two conditions of at
+/// most `MAX_OUTCOMES` atoms each always fit.
+pub(crate) const MAX_JOINT_OUTCOMES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AssetKind {
@@ -192,11 +196,7 @@ impl<'a> CtfCoverageResolver<'a> {
             Some((condition_id, collection, collection_id))
                 if condition_id == self.condition_id =>
             {
-                let canonical = canonical_collection(&collection, &self.outcomes)
-                    .map_err(|_| Error::OutputsMustUseRegularKeyset)?;
-                let expected = root_collection_id(&self.condition_id_bytes, &canonical)
-                    .map_err(|_| Error::OutputsMustUseRegularKeyset)?;
-                if collection != canonical || collection_id != expected {
+                if !self.is_root_collection(&collection, &collection_id) {
                     return Err(Error::OutputsMustUseRegularKeyset);
                 }
                 Ok(AssetKind::Conditional {
@@ -206,6 +206,36 @@ impl<'a> CtfCoverageResolver<'a> {
             }
             _ => Err(Error::OutputsMustUseRegularKeyset),
         }
+    }
+
+    /// Whether `collection` is a canonical collection string of this
+    /// condition and `collection_id` its recomputed root collection ID.
+    fn is_root_collection(&self, collection: &str, collection_id: &str) -> bool {
+        let Ok(canonical) = canonical_collection(collection, &self.outcomes) else {
+            return false;
+        };
+        root_collection_id(&self.condition_id_bytes, &canonical)
+            .is_ok_and(|expected| canonical == collection && expected == collection_id)
+    }
+
+    /// Indices of the atoms of a stored component of this condition, after
+    /// its collection string and root collection ID are recomputed.
+    fn component_atoms(&self, component: &NestedComponent) -> Result<Vec<usize>, Error> {
+        if !self.is_root_collection(
+            &component.outcome_collection,
+            &component.outcome_collection_id,
+        ) {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        parse_outcome_collection(&component.outcome_collection)
+            .iter()
+            .map(|atom| {
+                self.outcomes
+                    .iter()
+                    .position(|outcome| outcome == atom)
+                    .ok_or(Error::ConvertPayoffFeeViolation)
+            })
+            .collect()
     }
 
     fn keyset_info(&self, keyset: &Id, now: Option<u64>) -> Result<MintKeySetInfo, Error> {
@@ -270,15 +300,7 @@ impl OutcomeConservation {
     }
 
     pub(super) fn validate(&self, fee: u64) -> Result<(), Error> {
-        if fee == 0 {
-            return Err(Error::ConvertPayoffFeeViolation);
-        }
-        for balance in self.balances.values() {
-            if balance.inputs < fee || balance.outputs != balance.inputs - fee {
-                return Err(Error::ConvertPayoffFeeViolation);
-            }
-        }
-        Ok(())
+        validate_balances(self.balances.values(), fee)
     }
 
     /// Multi-party settlement must leave positive aggregate value in every outcome.
@@ -300,26 +322,283 @@ impl OutcomeConservation {
             return Err(Error::ConvertPayoffFeeViolation);
         }
         for outcome in &coverage.0.outcomes {
-            let balance = self
-                .balances
+            self.balances
                 .get_mut(outcome)
-                .ok_or(Error::ConvertPayoffFeeViolation)?;
-            let value = match side {
-                BalanceSide::Input => &mut balance.inputs,
-                BalanceSide::Output => &mut balance.outputs,
-            };
-            *value = value
-                .checked_add(amount)
-                .ok_or(Error::ConvertPayoffFeeViolation)?;
+                .ok_or(Error::ConvertPayoffFeeViolation)?
+                .add(side, amount)?;
         }
         Ok(())
     }
+}
+
+impl OutcomeBalance {
+    fn add(&mut self, side: BalanceSide, amount: u64) -> Result<(), Error> {
+        let value = match side {
+            BalanceSide::Input => &mut self.inputs,
+            BalanceSide::Output => &mut self.outputs,
+        };
+        *value = value
+            .checked_add(amount)
+            .ok_or(Error::ConvertPayoffFeeViolation)?;
+        Ok(())
+    }
+}
+
+/// The conservation rule: `F > 0`, and `in(o) >= F` and `out(o) == in(o) - F`
+/// on every outcome.
+fn validate_balances<'b>(
+    mut balances: impl Iterator<Item = &'b OutcomeBalance>,
+    fee: u64,
+) -> Result<(), Error> {
+    if fee == 0 || !balances.all(|balance| balance.inputs.checked_sub(fee) == Some(balance.outputs))
+    {
+        return Err(Error::ConvertPayoffFeeViolation);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
 enum BalanceSide {
     Input,
     Output,
+}
+
+/// Cover of one entry of a joint convert: for each listed condition, in
+/// ascending condition ID order, the indices of the atoms that it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JointCoverage(Vec<Vec<usize>>);
+
+impl JointCoverage {
+    /// Indices of the covered joint outcomes. A joint outcome has the index
+    /// `((a_1 * n_2 + a_2) * n_3 + a_3) ...` for the atoms `a_i` and the atom
+    /// counts `n_i` of the listed conditions.
+    fn joint_outcomes(&self, atom_counts: &[usize]) -> Vec<usize> {
+        let mut indices = vec![0];
+        for (atoms, count) in self.0.iter().zip(atom_counts) {
+            indices = indices
+                .iter()
+                .flat_map(|base| atoms.iter().map(move |atom| base * count + atom))
+                .collect();
+        }
+        indices
+    }
+}
+
+/// Resolves the keysets of a joint convert over two or more conditions to
+/// their cover of the joint outcomes (NUT-CTF-split-merge).
+pub(super) struct JointCoverageResolver<'a> {
+    mint: &'a Mint,
+    /// One resolver for each listed condition, in ascending condition ID order.
+    conditions: Vec<CtfCoverageResolver<'a>>,
+    outcome_count: usize,
+}
+
+impl<'a> JointCoverageResolver<'a> {
+    /// `conditions` are registered, in ascending condition ID order, and of
+    /// one collateral unit. Rejects an empty `Ω` (13041) and one of more than
+    /// [`MAX_JOINT_OUTCOMES`] joint outcomes (13051).
+    pub(super) fn new(mint: &'a Mint, conditions: &'a [StoredCondition]) -> Result<Self, Error> {
+        let conditions = conditions
+            .iter()
+            .map(|condition| CtfCoverageResolver::new(mint, condition))
+            .collect::<Result<Vec<_>, _>>()?;
+        if conditions.is_empty()
+            || conditions
+                .iter()
+                .any(|condition| condition.outcomes.is_empty())
+        {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        let outcome_count = conditions
+            .iter()
+            .try_fold(1usize, |count, condition| {
+                count
+                    .checked_mul(condition.outcomes.len())
+                    .filter(|count| *count <= MAX_JOINT_OUTCOMES)
+            })
+            .ok_or(Error::InvalidParentCollectionOrDepth)?;
+        Ok(Self {
+            mint,
+            conditions,
+            outcome_count,
+        })
+    }
+
+    pub(super) async fn resolve_input_entry(
+        &self,
+        key: &str,
+        proofs: &[Proof],
+    ) -> Result<JointCoverage, Error> {
+        self.resolve_declared_keysets(key, proofs.iter().map(|proof| &proof.keyset_id))
+            .await
+    }
+
+    pub(super) async fn resolve_output_entry(
+        &self,
+        key: &str,
+        outputs: &[BlindedMessage],
+    ) -> Result<JointCoverage, Error> {
+        self.resolve_declared_keysets(key, outputs.iter().map(|output| &output.keyset_id))
+            .await
+    }
+
+    async fn resolve_declared_keysets<'b>(
+        &self,
+        key: &str,
+        keysets: impl Iterator<Item = &'b Id>,
+    ) -> Result<JointCoverage, Error> {
+        let mut seen = HashSet::new();
+        let mut resolved = None;
+        for keyset in keysets {
+            if !seen.insert(*keyset) {
+                continue;
+            }
+            let coverage = self.resolve_keyset(key, keyset).await?;
+            if resolved.get_or_insert_with(|| coverage.clone()) != &coverage {
+                return Err(Error::ConvertPayoffFeeViolation);
+            }
+        }
+        resolved.ok_or(Error::UnknownKeySet)
+    }
+
+    /// The key `"*"` takes a regular keyset of the collateral unit. Any other
+    /// key takes a conditional keyset whose stored `outcome_collection_id` is
+    /// the key and whose components all belong to listed conditions.
+    async fn resolve_keyset(&self, key: &str, keyset: &Id) -> Result<JointCoverage, Error> {
+        let first = self.conditions.first().ok_or(Error::Internal)?;
+        first.keyset_info(keyset, Some(cdk_common::util::unix_time()))?;
+        let Some(components) = self
+            .mint
+            .localstore
+            .get_conditional_keyset_components(keyset)
+            .await?
+        else {
+            return match key {
+                "*" => self.cover(&[]),
+                _ => Err(Error::OutputsMustUseRegularKeyset),
+            };
+        };
+        if key == "*" {
+            return Err(Error::OutputsMustUseRegularKeyset);
+        }
+        // A nested row stores the nested collection ID beside its first component.
+        let stored_id = match components.as_slice() {
+            [root] => root.outcome_collection_id.clone(),
+            _ => {
+                self.mint
+                    .localstore
+                    .get_condition_for_keyset(keyset)
+                    .await?
+                    .ok_or(Error::ConvertPayoffFeeViolation)?
+                    .2
+            }
+        };
+        if stored_id != key || components.is_empty() {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        let component_ids = components
+            .iter()
+            .map(|component| hex_32(&component.outcome_collection_id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::ConvertPayoffFeeViolation)?;
+        let recomputed_id = match component_ids.as_slice() {
+            [root] => *root,
+            _ => compute_nested_collection_id(&component_ids)
+                .map_err(|_| Error::ConvertPayoffFeeViolation)?,
+        };
+        if to_hex(&recomputed_id) != stored_id {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        self.cover(&components)
+    }
+
+    /// Cover of a keyset with these stored components: the atoms of its
+    /// component for each listed condition that has one, every atom for the
+    /// others. Each component is verified against its listed condition, and
+    /// the components must be of different conditions in ascending order.
+    fn cover(&self, components: &[NestedComponent]) -> Result<JointCoverage, Error> {
+        let mut cover: Vec<Vec<usize>> = self
+            .conditions
+            .iter()
+            .map(|condition| (0..condition.outcomes.len()).collect())
+            .collect();
+        let mut previous = None;
+        for component in components {
+            let index = self
+                .conditions
+                .iter()
+                .position(|condition| condition.condition_id == component.condition_id)
+                .filter(|index| previous.is_none_or(|previous| *index > previous))
+                .ok_or(Error::ConvertPayoffFeeViolation)?;
+            previous = Some(index);
+            let atoms = cover.get_mut(index).ok_or(Error::Internal)?;
+            *atoms = self
+                .conditions
+                .get(index)
+                .ok_or(Error::Internal)?
+                .component_atoms(component)?;
+        }
+        Ok(JointCoverage(cover))
+    }
+}
+
+/// Checked aggregate input and output value of every joint outcome.
+pub(super) struct JointConservation {
+    atom_counts: Vec<usize>,
+    balances: Vec<OutcomeBalance>,
+}
+
+impl JointConservation {
+    pub(super) fn new(resolver: &JointCoverageResolver<'_>) -> Self {
+        Self {
+            atom_counts: resolver
+                .conditions
+                .iter()
+                .map(|condition| condition.outcomes.len())
+                .collect(),
+            balances: vec![OutcomeBalance::default(); resolver.outcome_count],
+        }
+    }
+
+    pub(super) fn add_inputs(
+        &mut self,
+        coverage: &JointCoverage,
+        proofs: &[Proof],
+    ) -> Result<(), Error> {
+        let amount = checked_amount_sum(proofs.iter().map(|proof| u64::from(proof.amount)))?;
+        self.add(coverage, amount, BalanceSide::Input)
+    }
+
+    pub(super) fn add_outputs(
+        &mut self,
+        coverage: &JointCoverage,
+        outputs: &[BlindedMessage],
+    ) -> Result<(), Error> {
+        let amount = checked_amount_sum(outputs.iter().map(|output| u64::from(output.amount)))?;
+        self.add(coverage, amount, BalanceSide::Output)
+    }
+
+    pub(super) fn validate(&self, fee: u64) -> Result<(), Error> {
+        validate_balances(self.balances.iter(), fee)
+    }
+
+    fn add(
+        &mut self,
+        coverage: &JointCoverage,
+        amount: u64,
+        side: BalanceSide,
+    ) -> Result<(), Error> {
+        if amount == 0 {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        for index in coverage.joint_outcomes(&self.atom_counts) {
+            self.balances
+                .get_mut(index)
+                .ok_or(Error::ConvertPayoffFeeViolation)?
+                .add(side, amount)?;
+        }
+        Ok(())
+    }
 }
 
 fn condition_outcomes(condition: &StoredCondition) -> Result<Vec<String>, Error> {

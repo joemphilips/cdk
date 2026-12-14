@@ -328,15 +328,21 @@ pub(super) async fn persist_swap_completion(
     Ok(())
 }
 
-/// Prepare, sign, and atomically persist one CTF conversion.
+/// Prepare, sign, and atomically persist one CTF conversion over the listed
+/// conditions. The transaction locks each condition in the given order, which
+/// must be ascending, and rejects the convert if any has a recorded result.
 #[cfg(feature = "conditional-tokens")]
 pub(in crate::mint) async fn execute_atomic_ctf_convert(
     mint: &Mint,
-    condition_id: &str,
+    condition_ids: &[String],
     input_proofs: &Proofs,
     blinded_messages: &[BlindedMessage],
     input_verification: Verification,
 ) -> Result<Vec<BlindSignature>, Error> {
+    // One lock order for every convert, so that two converts cannot deadlock.
+    if condition_ids.is_empty() || !condition_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(Error::Internal);
+    }
     let prepared =
         PreparedAtomicCtf::new(mint, input_proofs, blinded_messages, input_verification).await?;
     #[cfg(test)]
@@ -345,8 +351,8 @@ pub(in crate::mint) async fn execute_atomic_ctf_convert(
     let mut tx = mint.localstore().begin_transaction().await?;
     let result = persist_atomic_ctf_transaction(
         &mut tx,
+        condition_ids,
         AtomicCtfCommit {
-            condition_id,
             input_proofs,
             blinded_messages,
             blinded_secrets: &prepared.blinded_secrets,
@@ -497,8 +503,8 @@ async fn finish_atomic_ctf_settlement(
         let mut tx = mint.localstore().begin_transaction().await?;
         let outcome = persist_atomic_ctf_settlement_transaction(
             &mut tx,
+            condition_id,
             AtomicCtfCommit {
-                condition_id,
                 input_proofs,
                 blinded_messages,
                 blinded_secrets: &prepared.blinded_secrets,
@@ -572,7 +578,6 @@ fn canonical_input_proofs(input_proofs: &Proofs) -> Result<Proofs, Error> {
 
 #[cfg(feature = "conditional-tokens")]
 struct AtomicCtfCommit<'a> {
-    condition_id: &'a str,
     input_proofs: &'a Proofs,
     blinded_messages: &'a [BlindedMessage],
     blinded_secrets: &'a [PublicKey],
@@ -583,9 +588,12 @@ struct AtomicCtfCommit<'a> {
 #[cfg(feature = "conditional-tokens")]
 async fn persist_atomic_ctf_transaction(
     tx: &mut DynMintTransaction,
+    condition_ids: &[String],
     commit: AtomicCtfCommit<'_>,
 ) -> Result<(), Error> {
-    acquire_pending_condition(tx, commit.condition_id).await?;
+    for condition_id in condition_ids {
+        acquire_pending_condition(tx, condition_id).await?;
+    }
     persist_atomic_ctf_body(tx, commit).await
 }
 
@@ -633,6 +641,7 @@ enum AtomicSettlementOutcome {
 #[cfg(feature = "conditional-tokens")]
 async fn persist_atomic_ctf_settlement_transaction(
     tx: &mut DynMintTransaction,
+    condition_id: &str,
     commit: AtomicCtfCommit<'_>,
     record: AtomicSettlementRecord,
     response: &CtfSettlementResponse,
@@ -643,7 +652,7 @@ async fn persist_atomic_ctf_settlement_transaction(
     }
 
     let condition = tx
-        .get_condition_for_update(commit.condition_id)
+        .get_condition_for_update(condition_id)
         .await?
         .ok_or(Error::ConditionNotFound)?;
     if let Some(replay) = tx.get_ctf_settlement_replay(request_digest).await? {
