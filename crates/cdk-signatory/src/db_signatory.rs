@@ -1894,7 +1894,7 @@ mod test {
             final_expiry: None,
         };
         let prepared = signer.prepare_nested_keyset(args.clone()).await.unwrap();
-        let again = signer.prepare_nested_keyset(args).await.unwrap();
+        let again = signer.prepare_nested_keyset(args.clone()).await.unwrap();
         assert_eq!(prepared.info.id, again.info.id);
         assert_eq!(prepared.keyset.keys, again.keyset.keys);
 
@@ -1932,5 +1932,11 @@ mod test {
             let proofs = construct_proofs(signatures, vec![r], vec![secret], &keys).unwrap();
             signer.verify_proofs(proofs).await.unwrap();
         }
+
+        // The embedded service hands the request to its signatory.
+        let service = crate::embedded::Service::new(Arc::new(restarted));
+        let served = service.prepare_nested_keyset(args).await.unwrap();
+        assert_eq!(served.info.id, prepared.info.id);
+        assert_eq!(served.keyset.keys, prepared.keyset.keys);
     }
 }

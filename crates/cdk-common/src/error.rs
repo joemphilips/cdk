@@ -832,6 +832,16 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "conditional-tokens")]
+    #[test]
+    fn invalid_numeric_range_uses_code_13030() {
+        let response = ErrorResponse::from(Error::InvalidNumericRange);
+        assert_eq!(response.code, ErrorCode::InvalidNumericRange);
+        assert_eq!(response.code.to_code(), 13030);
+        assert_eq!(response.detail, "Invalid numeric range");
+        assert_eq!(ErrorCode::from_code(13030), ErrorCode::InvalidNumericRange);
+    }
+
     #[cfg(feature = "mint")]
     #[test]
     fn payment_backend_error_response_redacts_backend_detail() {
