@@ -1579,6 +1579,37 @@ async fn test_register_condition_rejects_different_keyset_set() {
     );
 }
 
+/// A registered condition is registered again only with its tags and its
+/// parameters.
+#[tokio::test]
+async fn test_register_condition_rejects_other_tags_or_parameters() {
+    let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let units = [(CurrencyUnit::Sat, 1), (CurrencyUnit::Msat, 1)];
+    let mint = build_test_mint_with_units(db, &[9; 32], &units)
+        .await
+        .unwrap();
+    let oracle = create_test_oracle();
+    let (_, hex_tlv) = create_test_announcement(&oracle, &["YES", "NO"], "repeated-event");
+    let request = enum_condition_request("Repeated condition", vec![hex_tlv]);
+    let registered = mint.register_condition(request.clone()).await.unwrap();
+
+    let mut other_tags = request.clone();
+    other_tags.tags[0][1] = "Another description".to_string();
+    let mut other_unit = request.clone();
+    other_unit.collateral = Some("msat".to_string());
+    for changed in [other_tags, other_unit] {
+        let result = mint.register_condition(changed).await;
+        assert!(
+            matches!(result, Err(Error::ConditionAlreadyExists)),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    let again = mint.register_condition(request).await.unwrap();
+    assert_eq!(again.keysets, registered.keysets);
+}
+
 /// Test get_conditions returns registered conditions
 #[tokio::test]
 async fn test_get_conditions_returns_registered() {

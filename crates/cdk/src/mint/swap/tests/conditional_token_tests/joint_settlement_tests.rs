@@ -425,11 +425,18 @@ async fn keysets_must_be_active_and_of_the_collateral_unit() {
         example(&mint, &joint, &in_usd, EXAMPLE).0,
         example(&mint, &joint, &positions, out_in_usd).0,
     ];
-    for request in requests {
-        let error = reject(&mint, &request).await;
+    for request in &requests {
+        let error = reject(&mint, request).await;
         let unit = matches!(error, CtfSettlementError::CollateralUnitMismatch);
         assert!(unit, "{error:?}");
     }
+    // The unit of a keyset is checked before its fee.
+    let expiry = mint.get_keyset_info(&usd).unwrap().final_expiry;
+    rewrite_test_keyset(&mint, usd, true, 0, expiry);
+    let error = reject(&mint, &requests[0]).await;
+    let unit = matches!(error, CtfSettlementError::CollateralUnitMismatch);
+    assert!(unit, "{error:?}");
+    rewrite_test_keyset(&mint, usd, true, 1, expiry);
 
     commit(&mint, &buy, &buyers).await;
     commit(&mint, &sell, &sellers).await;
@@ -515,7 +522,7 @@ async fn a_joint_settlement_replays_and_records_its_cutoff_rejection() {
     let mint = nested_test_mint().await;
     let joint = example_fixture(&mint, false).await;
     let now = unix_time();
-    let cutoff = now + 60;
+    let cutoff = now + 600;
     let (request, parties) = locked_example(&mint, &joint, cutoff, None).await;
     let (response, _) = commit(&mint, &request, &parties).await;
     let completed = completed_swap_count(&mint).await;
@@ -555,16 +562,18 @@ async fn a_joint_settlement_replays_and_records_its_cutoff_rejection() {
 async fn the_earliest_final_expiry_of_a_keyset_of_the_request_bounds_it() {
     let mint = nested_test_mint().await;
     let joint = example_fixture(&mint, false).await;
-    let now = unix_time();
-    let (request, parties) = locked_example(&mint, &joint, now + 60, None).await;
-    // PARTY_B is a keyset of the request, HI is not.
-    let (party_b, hi) = (joint.keysets["PARTY_B"], joint.keysets["HI"]);
-    rewrite_test_keyset(&mint, party_b, true, 1, Some(now + 60));
+    let expiry = unix_time() + 600;
+    let (request, parties) = locked_example(&mint, &joint, expiry, None).await;
+    // PARTY_B is a conditional keyset of the request. HI is not a keyset of
+    // the request, and the regular keyset of the request is not conditional.
+    let [party_b, hi, regular] = ["PARTY_B", "HI", "*"].map(|name| joint.keysets[name]);
+    rewrite_test_keyset(&mint, party_b, true, 1, Some(expiry));
     let error = reject(&mint, &request).await;
     let beyond = matches!(error, CtfSettlementError::AuthorizationBeyondKeysetExpiry);
     assert!(beyond, "{error:?}");
     rewrite_test_keyset(&mint, party_b, true, 1, None);
-    rewrite_test_keyset(&mint, hi, true, 1, Some(now + 60));
+    rewrite_test_keyset(&mint, hi, true, 1, Some(expiry));
+    rewrite_test_keyset(&mint, regular, true, 1, Some(expiry));
     commit(&mint, &request, &parties).await;
 }
 
