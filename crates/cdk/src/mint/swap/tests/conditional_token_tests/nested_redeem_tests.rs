@@ -294,20 +294,25 @@ async fn nested_payout_rounds_once() {
 /// Without the fee, two floors also pay less than one: floor(45 * 9 / 11)
 /// = floor(86 * 3 / 7) = 36 < 37, and floor(60 * 2 / 11) = floor(19 * 4 / 7)
 /// = 10 < 11.
+///
+/// 77 tokens pay 77 * 27 / 77 = 27 and 77 * 8 / 77 = 8 without a remainder:
+/// a ratio that is rounded before the multiplication pays less.
 #[tokio::test]
 async fn nested_redeem_of_two_numeric_components_rounds_once_per_request() {
     const AMOUNT: u64 = 106;
-    // The legs, the payout of one request, and the payouts of the two steps
-    // when the first condition is removed first and when the second is.
+    // The legs, the payout of one request, the payouts of the two steps when
+    // the first condition is removed first and when the second is, and the
+    // payout of 77 tokens.
     let cases = [
-        ([(0, 7, "HI"), (1, 12, "LO")], 37, [45, 36], [86, 36]),
-        ([(0, 7, "LO"), (1, 12, "HI")], 11, [60, 10], [19, 10]),
+        ([(0, 7, "HI"), (1, 12, "LO")], 37, [45, 36], [86, 36], 27),
+        ([(0, 7, "LO"), (1, 12, "HI")], 11, [60, 10], [19, 10], 8),
     ];
-    for (legs, one_request, first_removed, second_removed) in cases {
+    for (legs, one_request, first_removed, second_removed, of_77) in cases {
         let mint = nested_test_mint().await;
         let (nested, roots) = numeric_nested(&mint, legs, 3).await;
         let regular = get_regular_keyset_id(&mint);
         assert_payout(&mint, nested, AMOUNT, regular, one_request).await;
+        assert_payout(&mint, nested, 77, regular, of_77).await;
         // Outputs in the root keyset of one component remove the other one.
         for (kept, [partial, root]) in [(roots[1], first_removed), (roots[0], second_removed)] {
             let tokens = assert_payout(&mint, nested, AMOUNT, kept, partial).await;

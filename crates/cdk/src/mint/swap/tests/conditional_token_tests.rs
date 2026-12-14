@@ -1588,16 +1588,19 @@ async fn test_register_condition_rejects_other_tags_or_parameters() {
     let mint = build_test_mint_with_units(db, &[9; 32], &units)
         .await
         .unwrap();
-    let oracle = create_test_oracle();
-    let (_, hex_tlv) = create_test_announcement(&oracle, &["YES", "NO"], "repeated-event");
-    let request = enum_condition_request("Repeated condition", vec![hex_tlv]);
+    // Two oracles announce the event, so thresholds 1 and 2 are both valid.
+    let announcements = [create_test_oracle(), create_test_oracle_2()]
+        .map(|oracle| create_test_announcement(&oracle, &["YES", "NO"], "repeated-event").1);
+    let request = enum_condition_request("Repeated condition", announcements.to_vec());
     let registered = mint.register_condition(request.clone()).await.unwrap();
 
     let mut other_tags = request.clone();
     other_tags.tags[0][1] = "Another description".to_string();
     let mut other_unit = request.clone();
     other_unit.collateral = Some("msat".to_string());
-    for changed in [other_tags, other_unit] {
+    let mut other_threshold = request.clone();
+    other_threshold.threshold = 2;
+    for changed in [other_tags, other_unit, other_threshold] {
         let result = mint.register_condition(changed).await;
         assert!(
             matches!(result, Err(Error::ConditionAlreadyExists)),
