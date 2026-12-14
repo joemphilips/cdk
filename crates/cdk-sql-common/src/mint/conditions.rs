@@ -181,9 +181,10 @@ fn mint_keyset_info_to_conditional_keyset_info(
         active: info.active,
         input_fee_ppk: Some(info.input_fee_ppk),
         final_expiry: info.final_expiry,
-        condition_id,
-        outcome_collection,
+        condition_id: Some(condition_id),
+        outcome_collection: Some(outcome_collection),
         outcome_collection_id,
+        components: None,
         registered_at: created_at,
     })
 }

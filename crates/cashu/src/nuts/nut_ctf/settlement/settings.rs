@@ -98,8 +98,18 @@ pub enum NutCtfSettlementSettingsError {
 pub struct NutCtfSplitMergeSettings {
     /// Whether legacy single-party CTF convert is supported.
     pub supported: bool,
+    /// Largest collection depth; 1 means no nested collections. Serialized
+    /// only when greater than 1.
+    #[serde(skip_serializing_if = "is_root_depth")]
+    max_depth: u8,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     multi_party: Option<NutCtfSettlementSettings>,
+}
+
+const ROOT_DEPTH: u8 = 1;
+
+fn is_root_depth(max_depth: &u8) -> bool {
+    *max_depth <= ROOT_DEPTH
 }
 
 impl NutCtfSplitMergeSettings {
@@ -107,8 +117,25 @@ impl NutCtfSplitMergeSettings {
     pub const fn single_party(supported: bool) -> Self {
         Self {
             supported,
+            max_depth: ROOT_DEPTH,
             multi_party: None,
         }
+    }
+
+    /// Set the largest supported collection depth. Zero is invalid.
+    pub fn with_max_depth(mut self, max_depth: u8) -> Result<Self, NutCtfSettlementSettingsError> {
+        if max_depth == 0 {
+            return Err(NutCtfSettlementSettingsError::InvalidLimit(
+                "max_depth must be at least one",
+            ));
+        }
+        self.max_depth = max_depth;
+        Ok(self)
+    }
+
+    /// Return the largest supported collection depth (1 when not advertised).
+    pub const fn max_depth(&self) -> u8 {
+        self.max_depth
     }
 
     /// Add a complete multi-party range-settlement capability.
@@ -149,9 +176,12 @@ impl<'de> Deserialize<'de> for NutCtfSplitMergeSettings {
                 "multi-party CTF settlement requires supported=true",
             ));
         }
+        let settings = Self::single_party(raw.supported)
+            .with_max_depth(raw.max_depth.unwrap_or(ROOT_DEPTH))
+            .map_err(serde::de::Error::custom)?;
         Ok(Self {
-            supported: raw.supported,
             multi_party,
+            ..settings
         })
     }
 }
@@ -161,6 +191,7 @@ impl<'de> Deserialize<'de> for NutCtfSplitMergeSettings {
 #[derive(Debug, Deserialize)]
 struct NutCtfSplitMergeSettingsWire {
     supported: bool,
+    max_depth: Option<u8>,
     max_participants: Option<u64>,
     max_inputs: Option<u64>,
     max_outputs: Option<u64>,

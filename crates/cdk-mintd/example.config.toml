@@ -86,6 +86,9 @@ tti = 60
 # tos_url = "https://example.com/terms-of-service"
 # NUT-CTF default keyset creation policy: "none", "one-vs-rest", or "all"
 # ctf_default_keyset_creation = "one-vs-rest"
+# NUT-CTF-split-merge largest nested collection depth. 1 (the default) means no
+# nested collections; it is advertised only when greater than 1.
+# ctf_max_depth = 2
 # NUT-CTF registration fee policies, denominated in each collateral unit's smallest unit.
 # [[mint_info.ctf_registration_fees]]
 # unit = "msat"
