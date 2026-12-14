@@ -7,7 +7,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[cfg(feature = "conditional-tokens")]
-use crate::signatory::{PrepareConditionalKeysetArguments, PreparedConditionalKeySet};
+use crate::signatory::{
+    PrepareConditionalKeysetArguments, PrepareNestedKeysetArguments, PreparedConditionalKeySet,
+};
 use crate::signatory::{RotateKeyArguments, Signatory, SignatoryKeySet, SignatoryKeysets};
 
 enum Request {
@@ -30,6 +32,13 @@ enum Request {
     PrepareConditionalKeyset(
         (
             PrepareConditionalKeysetArguments,
+            oneshot::Sender<Result<PreparedConditionalKeySet, Error>>,
+        ),
+    ),
+    #[cfg(feature = "conditional-tokens")]
+    PrepareNestedKeyset(
+        (
+            PrepareNestedKeysetArguments,
             oneshot::Sender<Result<PreparedConditionalKeySet, Error>>,
         ),
     ),
@@ -111,6 +120,13 @@ impl Service {
                 #[cfg(feature = "conditional-tokens")]
                 Request::PrepareConditionalKeyset((args, response)) => {
                     let output = handler.prepare_conditional_keyset(args).await;
+                    if let Err(err) = response.send(output) {
+                        tracing::error!("Error sending response: {:?}", err);
+                    }
+                }
+                #[cfg(feature = "conditional-tokens")]
+                Request::PrepareNestedKeyset((args, response)) => {
+                    let output = handler.prepare_nested_keyset(args).await;
                     if let Err(err) = response.send(output) {
                         tracing::error!("Error sending response: {:?}", err);
                     }
@@ -200,6 +216,21 @@ impl Signatory for Service {
         let (tx, rx) = oneshot::channel();
         self.pipeline
             .send(Request::PrepareConditionalKeyset((args, tx)))
+            .await
+            .map_err(|e| Error::SendError(e.to_string()))?;
+
+        rx.await.map_err(|e| Error::RecvError(e.to_string()))?
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[tracing::instrument(skip(self))]
+    async fn prepare_nested_keyset(
+        &self,
+        args: PrepareNestedKeysetArguments,
+    ) -> Result<PreparedConditionalKeySet, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.pipeline
+            .send(Request::PrepareNestedKeyset((args, tx)))
             .await
             .map_err(|e| Error::SendError(e.to_string()))?;
 

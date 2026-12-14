@@ -225,12 +225,19 @@ impl Mint {
         }
         let input_keyset_id = inputs[0].keyset_id;
 
-        // 2. Look up the condition for this keyset
-        let (condition_id, outcome_collection, _outcome_collection_id) = self
+        // 2. Look up the condition for this keyset. A nested keyset is not a
+        // keyset of its first component's condition. A later phase replaces
+        // this rejection with the redemption of nested tokens.
+        let components = self
             .localstore
-            .get_condition_for_keyset(&input_keyset_id)
+            .get_conditional_keyset_components(&input_keyset_id)
             .await?
             .ok_or(Error::ConditionNotFound)?;
+        let [root] = components.as_slice() else {
+            return Err(Error::OutputsMustUseRegularKeyset);
+        };
+        let (condition_id, outcome_collection) =
+            (root.condition_id.clone(), root.outcome_collection.clone());
 
         let condition = self
             .localstore
