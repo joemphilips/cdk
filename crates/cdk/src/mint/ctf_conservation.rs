@@ -678,3 +678,321 @@ fn hex_32(hex: &str) -> Result<[u8; 32], Error> {
     let bytes = from_hex(hex)?;
     bytes.try_into().map_err(|_| Error::InvalidConditionId)
 }
+
+/// Model tests of the cover of a joint convert and of the conservation rule
+/// (NUT-CTF-split-merge, "Joint Outcomes" and "Conservation Rule"). Each test
+/// draws its cases from a fixed seed and compares the code with a model
+/// written from the protocol text. `CTF_PROPERTY_CASES` multiplies the number
+/// of cases.
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use bitcoin::secp256k1::rand::rngs::StdRng;
+    use bitcoin::secp256k1::rand::{Rng, SeedableRng};
+
+    use super::*;
+
+    const SEED: u64 = 0xc7f0_5eed;
+
+    fn cases(base: usize) -> usize {
+        let factor = std::env::var("CTF_PROPERTY_CASES").ok();
+        base * factor.and_then(|factor| factor.parse().ok()).unwrap_or(1)
+    }
+
+    /// The index of a joint outcome: the sum of `a_i` times the product of
+    /// the atom counts of the conditions after `i`.
+    fn index(atoms: &[usize], counts: &[usize]) -> usize {
+        let weight = |i: usize| counts[i + 1..].iter().product::<usize>();
+        atoms
+            .iter()
+            .enumerate()
+            .map(|(i, atom)| atom * weight(i))
+            .sum()
+    }
+
+    /// Every joint outcome that picks one atom of each set.
+    fn picks(sets: &[Vec<usize>]) -> Vec<Vec<usize>> {
+        let mut picks = vec![Vec::new()];
+        for set in sets {
+            let mut longer = Vec::new();
+            for pick in &picks {
+                for atom in set {
+                    longer.push([pick.as_slice(), &[*atom]].concat());
+                }
+            }
+            picks = longer;
+        }
+        picks
+    }
+
+    fn all_atoms(counts: &[usize]) -> Vec<Vec<usize>> {
+        counts.iter().map(|count| (0..*count).collect()).collect()
+    }
+
+    /// Atom counts of 1 to `max` conditions, each of 1 to 5 atoms, with at
+    /// most `limit` joint outcomes.
+    fn atom_counts(rng: &mut StdRng, max: usize, limit: usize) -> Vec<usize> {
+        loop {
+            let counts: Vec<usize> = (0..rng.gen_range(1..=max))
+                .map(|_| rng.gen_range(1..=5))
+                .collect();
+            if counts.iter().product::<usize>() <= limit {
+                return counts;
+            }
+        }
+    }
+
+    /// A random non-empty set of the atoms `0..count`, in any order.
+    fn atom_set(rng: &mut StdRng, count: usize) -> Vec<usize> {
+        let mut set: Vec<usize> = (0..count).filter(|_| rng.gen_bool(0.5)).collect();
+        if set.is_empty() {
+            set.push(rng.gen_range(0..count));
+        }
+        if rng.gen_bool(0.5) {
+            set.reverse();
+        }
+        set
+    }
+
+    /// A random cover: collateral, or a random set of atoms of each condition.
+    fn random_cover(rng: &mut StdRng, counts: &[usize]) -> Vec<Vec<usize>> {
+        if rng.gen_bool(0.2) {
+            return all_atoms(counts);
+        }
+        counts.iter().map(|count| atom_set(rng, *count)).collect()
+    }
+
+    #[test]
+    fn joint_outcomes_are_the_picks_of_one_covered_atom_of_each_condition() {
+        let mut rng = StdRng::seed_from_u64(SEED);
+        for case in 0..cases(5_000) {
+            let counts = atom_counts(&mut rng, 4, usize::MAX);
+            let cover: Vec<Vec<usize>> = counts.iter().map(|n| atom_set(&mut rng, *n)).collect();
+            let one: Vec<Vec<usize>> = cover.iter().map(|set| vec![set[0]]).collect();
+            for (name, cover) in [
+                ("random", cover),
+                ("full", all_atoms(&counts)),
+                ("one", one),
+            ] {
+                let got = JointCoverage(cover.clone()).joint_outcomes(&counts);
+                let distinct: BTreeSet<usize> = got.iter().copied().collect();
+                let expected: BTreeSet<usize> = match name {
+                    "full" => (0..counts.iter().product()).collect(),
+                    _ => picks(&cover).iter().map(|w| index(w, &counts)).collect(),
+                };
+                assert!(
+                    got.len() == distinct.len() && distinct == expected,
+                    "seed {SEED}, case {case}: counts {counts:?}, {name} cover {cover:?}: {got:?}"
+                );
+                assert!(name != "one" || got.len() == 1);
+            }
+        }
+    }
+
+    /// One entry of a request: its cover (atoms of each condition), amount
+    /// and side.
+    type Entry = (Vec<Vec<usize>>, u64, BalanceSide);
+
+    fn covers(cover: &[Vec<usize>], w: &[usize]) -> bool {
+        w.iter().zip(cover).all(|(atom, set)| set.contains(atom))
+    }
+
+    /// The sum of the amounts of the entries of one side that cover `w`.
+    fn value(entries: &[Entry], w: &[usize], input: bool) -> u128 {
+        let side = |s: &BalanceSide| matches!(s, BalanceSide::Input) == input;
+        let entries = entries
+            .iter()
+            .filter(|(cover, _, s)| side(s) && covers(cover, w));
+        entries.map(|(_, amount, _)| u128::from(*amount)).sum()
+    }
+
+    /// The verdict of the protocol text: `F > 0`, positive amounts, and on
+    /// every joint outcome `in(w) >= F` and `out(w) == in(w) - F` as amounts
+    /// of the wire type (`u64`). The multi-party rule also needs `out(w) > 0`.
+    fn model(counts: &[usize], entries: &[Entry], fee: u64, multi_party: bool) -> bool {
+        let (fee, max) = (u128::from(fee), u128::from(u64::MAX));
+        let conserved = |w: &Vec<usize>| {
+            let (inputs, outputs) = (value(entries, w, true), value(entries, w, false));
+            inputs <= max
+                && outputs <= max
+                && inputs >= fee
+                && outputs == inputs - fee
+                && (!multi_party || outputs > 0)
+        };
+        fee > 0
+            && entries.iter().all(|(_, amount, _)| *amount > 0)
+            && picks(&all_atoms(counts)).iter().all(conserved)
+    }
+
+    /// Outputs that make `inputs` conserve value with `fee`: some collateral,
+    /// then covers inside the outcomes that still need value.
+    fn balance(rng: &mut StdRng, counts: &[usize], inputs: &[Entry], fee: u64) -> Vec<Entry> {
+        let worlds = picks(&all_atoms(counts));
+        let rest = worlds
+            .iter()
+            .map(|w| value(inputs, w, true) - u128::from(fee));
+        let mut rest: Vec<u128> = rest.collect();
+        let mut outputs = Vec::new();
+        let mut take = |rng: &mut StdRng, cover: Vec<Vec<usize>>, rest: &mut Vec<u128>| {
+            let room = worlds
+                .iter()
+                .zip(rest.iter())
+                .filter(|(w, _)| covers(&cover, w));
+            let room = room
+                .map(|(_, r)| *r)
+                .min()
+                .unwrap_or(0)
+                .min(u128::from(u64::MAX));
+            let room = room as u64;
+            let amount = match outputs.len() < 6 && rng.gen_bool(0.5) {
+                true => rng.gen_range(0..=room),
+                false => room,
+            };
+            if amount > 0 {
+                for (w, r) in worlds.iter().zip(rest.iter_mut()) {
+                    *r -= u128::from(amount) * u128::from(covers(&cover, w));
+                }
+                outputs.push((cover, amount, BalanceSide::Output));
+            }
+        };
+        take(rng, all_atoms(counts), &mut rest);
+        while let Some(start) = rest.iter().position(|r| *r > 0) {
+            // The outcome `start`, widened on each condition while every
+            // joint outcome of the cover still needs value.
+            let mut cover: Vec<Vec<usize>> = worlds[start].iter().map(|a| vec![*a]).collect();
+            for i in 0..counts.len() {
+                for atom in (0..counts[i]).filter(|_| rng.gen_bool(0.5)) {
+                    let mut wider = cover.clone();
+                    if !wider[i].contains(&atom) {
+                        wider[i].push(atom);
+                    }
+                    let mut inside = worlds.iter().zip(&rest).filter(|(w, _)| covers(&wider, w));
+                    if inside.all(|(_, r)| *r > 0) {
+                        cover = wider;
+                    }
+                }
+            }
+            take(rng, cover, &mut rest);
+        }
+        outputs
+    }
+
+    /// A request over `counts`: usually built to conserve value and then,
+    /// with probability one half, changed in one place.
+    fn request(rng: &mut StdRng, counts: &[usize]) -> (Vec<Entry>, u64) {
+        let large = rng.gen_bool(0.15);
+        let amount = |rng: &mut StdRng| match large {
+            true => rng.gen_range(u64::MAX / 4..=u64::MAX / 2),
+            false => rng.gen_range(1..=40),
+        };
+        let entry = |rng: &mut StdRng, side| (random_cover(rng, counts), amount(rng), side);
+        let mut entries: Vec<Entry> = Vec::new();
+        for _ in 0..rng.gen_range(1..=3) {
+            entries.push(entry(rng, BalanceSide::Input));
+        }
+        if rng.gen_bool(0.2) {
+            for _ in 0..rng.gen_range(0..=3) {
+                entries.push(entry(rng, BalanceSide::Output));
+            }
+            return (entries, rng.gen_range(0..=3));
+        }
+        // Collateral of at least the fee, so that every outcome can pay it.
+        let mut fee = [0, rng.gen_range(1..=3)][usize::from(rng.gen_range(0..10) > 0)];
+        entries.push((all_atoms(counts), amount(rng).max(fee), BalanceSide::Input));
+        // Sometimes the fee takes all the value of an outcome.
+        let worlds = picks(&all_atoms(counts));
+        let least = worlds
+            .iter()
+            .map(|w| value(&entries, w, true))
+            .min()
+            .unwrap_or(0);
+        if fee > 0 && rng.gen_bool(0.2) {
+            fee = least.min(u128::from(u64::MAX)) as u64;
+        }
+        let outputs = balance(rng, counts, &entries, fee);
+        entries.extend(outputs);
+        if rng.gen_bool(0.5) {
+            let pick = rng.gen_range(0..entries.len());
+            match rng.gen_range(0..6) {
+                0 => entries[pick].1 = entries[pick].1.wrapping_add(1),
+                1 => entries[pick].1 = entries[pick].1.wrapping_sub(1),
+                2 => drop(entries.remove(pick)),
+                3 => entries[pick].0 = random_cover(rng, counts),
+                4 => fee = 0,
+                _ => entries[pick].1 = u64::MAX - rng.gen_range(0..2),
+            }
+        }
+        (entries, fee)
+    }
+
+    /// The verdicts of `validate` and `validate_multi_party` after `add` of
+    /// every entry in order.
+    fn joint_verdicts(counts: &[usize], entries: &[Entry], fee: u64) -> [bool; 2] {
+        let mut conservation = JointConservation {
+            atom_counts: counts.to_vec(),
+            balances: vec![OutcomeBalance::default(); counts.iter().product()],
+        };
+        let added = entries.iter().all(|(cover, amount, side)| {
+            let cover = JointCoverage(cover.clone());
+            conservation.add(&cover, *amount, *side).is_ok()
+        });
+        [
+            added && conservation.validate(fee).is_ok(),
+            added && conservation.validate_multi_party(fee).is_ok(),
+        ]
+    }
+
+    fn outcome_verdicts(count: usize, entries: &[Entry], fee: u64) -> [bool; 2] {
+        let names: Vec<String> = (0..count).map(|atom| format!("O{atom}")).collect();
+        let mut conservation = OutcomeConservation::new(&names);
+        let added = entries.iter().all(|(cover, amount, side)| {
+            let outcomes = cover[0].iter().map(|atom| names[*atom].clone()).collect();
+            let kind = AssetKind::Collateral;
+            let coverage = ResolvedCoverage(AssetCoverage { kind, outcomes });
+            conservation.add(&coverage, *amount, *side).is_ok()
+        });
+        [
+            added && conservation.validate(fee).is_ok(),
+            added && conservation.validate_multi_party(fee).is_ok(),
+        ]
+    }
+
+    /// Compare `verdicts` with the model on random requests of at most
+    /// `conditions` conditions, and require both verdicts to occur.
+    fn check_conservation(conditions: usize, verdicts: fn(&[usize], &[Entry], u64) -> [bool; 2]) {
+        let seed = SEED + conditions as u64;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut accepted = [0usize; 2];
+        let total = cases(3_000);
+        for case in 0..total {
+            let counts = atom_counts(&mut rng, conditions, 48);
+            let (entries, fee) = request(&mut rng, &counts);
+            let got = verdicts(&counts, &entries, fee);
+            let expected = [false, true].map(|multi| model(&counts, &entries, fee, multi));
+            assert_eq!(
+                got, expected,
+                "seed {seed}, case {case}: counts {counts:?}, fee {fee}, entries {entries:?}"
+            );
+            for (count, verdict) in accepted.iter_mut().zip(got) {
+                *count += usize::from(verdict);
+            }
+        }
+        // The generator reaches both verdicts of both rules.
+        assert!(accepted
+            .iter()
+            .all(|count| (total / 10..total * 9 / 10).contains(count)));
+    }
+
+    #[test]
+    fn joint_conservation_follows_the_rule_on_every_joint_outcome() {
+        check_conservation(4, joint_verdicts);
+    }
+
+    #[test]
+    fn outcome_conservation_follows_the_rule_on_every_outcome() {
+        check_conservation(1, |counts, entries, fee| {
+            outcome_verdicts(counts[0], entries, fee)
+        });
+    }
+}
