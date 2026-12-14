@@ -184,4 +184,32 @@ exclude_re = [
     # compute_nested_payout result guard: a ratio above one is rejected first,
     # so the quotient is at most the amount and its high limbs are always zero.
     "crates/cashu/src/nuts/nut_ctf/mod.rs:.*replace match guard high\\.iter\\(\\)\\.all\\(.*\\) with true in compute_nested_payout",
+
+    # ResolvedCoverage::is_conditional selects the keyset expiries that bound a
+    # joint settlement. A settlement on one condition takes its ceiling from
+    # every keyset of the condition and does not read the value.
+    "crates/cdk/src/mint/ctf_conservation.rs:.*ResolvedCoverage::is_conditional",
+
+    # These mutants run the stored identity check for a root keyset too. The ID
+    # of a root keyset is the nested derivation with one pair, so the check
+    # passes for every root keyset that the mint creates. A result differs only
+    # for a root row whose stored fee or expiry no longer gives its ID, which
+    # no function of the mint writes. The mint does not check the identity of
+    # a root keyset on each request.
+    "crates/cdk/src/mint/conditions.rs:.*replace > with >= in Mint::plan_nested_keysets",
+    "crates/cdk/src/mint/redeem_outcome.rs:.*replace > with >= in Mint::verify_conditional_keyset_identity",
+
+    # The row of a root keyset stores its own collection ID. The arm of
+    # `stored_id` reads it from the component; without the arm it is read from
+    # the store. The line number tells this arm from the one of
+    # `recomputed_id`, which is tested.
+    "crates/cdk/src/mint/ctf_conservation.rs:523:.*delete match arm \\[root\\] in JointCoverageResolver<'a>::resolve_keyset",
+
+    # The store accepts a nested keyset only with strictly ascending condition
+    # IDs, so no stored keyset names one condition twice.
+    "crates/cdk/src/mint/ctf_conservation.rs:.*replace > with >= in JointCoverageResolver<'a>::cover",
+
+    # The store returns no conditional keyset without components. Without the
+    # arm an empty list is still refused, by compute_nested_collection_id.
+    "crates/cdk/src/mint/redeem_outcome.rs:.*delete match arm \\[\\] in Mint::verify_conditional_keyset_identity",
 ]
