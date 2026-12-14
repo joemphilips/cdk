@@ -40,10 +40,17 @@ async fn rejection(mint: &Mint, nested: Id, keyset: Id) -> ErrorCode {
 }
 
 /// Redeem `amount` new tokens of `nested` into `keyset` and check that the
-/// payout is exactly `payout`: outputs of `payout` are rejected, outputs of
-/// `payout - FEE` are signed, and the inputs are then spent.
+/// payout is exactly `payout`, as [`assert_payout_of`] does.
 async fn assert_payout(mint: &Mint, nested: Id, amount: u64, keyset: Id, payout: u64) -> Proofs {
     let inputs = nested_proofs(mint, nested, amount).await;
+    assert_payout_of(mint, inputs, keyset, payout).await
+}
+
+/// Redeem `inputs` into `keyset` and check that the payout is exactly
+/// `payout`: outputs of `payout` are rejected and spend nothing, because
+/// outputs of `payout - FEE` are signed next for the same inputs, which are
+/// then spent.
+async fn assert_payout_of(mint: &Mint, inputs: Proofs, keyset: Id, payout: u64) -> Proofs {
     let error = redeem(mint, inputs.clone(), keyset, payout)
         .await
         .unwrap_err();
@@ -60,21 +67,24 @@ async fn assert_payout(mint: &Mint, nested: Id, amount: u64, keyset: Id, payout:
 }
 
 /// Register two numeric conditions, each `(lo_bound, hi_bound, side)`, store
-/// the nested keyset of their sides and record `value` for both.
-async fn numeric_nested(mint: &Mint, legs: [(i64, i64, &str); 2], value: i64) -> Id {
+/// the nested keyset of their sides and record `value` for both. Returns the
+/// nested keyset and the root keyset of each side, in the order of `legs`.
+async fn numeric_nested(mint: &Mint, legs: [(i64, i64, &str); 2], value: i64) -> (Id, [Id; 2]) {
     let mut components = Vec::new();
     let mut condition_ids = Vec::new();
+    let mut roots = Vec::new();
     for (lo_bound, hi_bound, side) in legs {
         let (condition_id, keysets) = register_numeric_condition(mint, lo_bound, hi_bound).await;
         components.push(root_component(mint, &keysets[side]).await);
         condition_ids.push(condition_id);
+        roots.push(keysets[side]);
     }
     let nested = store_nested_keyset(mint, components).await;
     let witness = create_numeric_oracle_witness(&create_test_oracle(), value, 10, false, 5);
     for condition_id in condition_ids {
         attest(mint, &condition_id, &witness).await;
     }
-    nested
+    (nested, [roots[0], roots[1]])
 }
 
 /// Store a nested keyset of `components` whose stored nested collection ID is
@@ -219,7 +229,7 @@ async fn nested_payout_is_exact_beyond_128_bits() {
     let mint = nested_test_mint().await;
     let amount = 4_000_000_000u64;
     // HI of [-4e18, 4e18] and LO of [-3e18, 5e18], both settled at 12345.
-    let nested = numeric_nested(
+    let (nested, _) = numeric_nested(
         &mint,
         [(-4 * E18, 4 * E18, "HI"), (-3 * E18, 5 * E18, "LO")],
         12_345,
@@ -258,8 +268,52 @@ async fn nested_payout_rounds_once() {
     // One floor:  floor(16 * 2 * 4 / (3 * 6)) = floor(128 / 18) = 7.
     // Two floors: floor(floor(16 * 2 / 3) * 4 / 6) = floor(10 * 4 / 6) = 6,
     // and floor(floor(16 * 4 / 6) * 2 / 3) = 6 in the other order.
-    let nested = numeric_nested(&mint, [(0, 3, "HI"), (0, 6, "LO")], 2).await;
+    let (nested, _) = numeric_nested(&mint, [(0, 3, "HI"), (0, 6, "LO")], 2).await;
     assert_payout(&mint, nested, 16, get_regular_keyset_id(&mint), 7).await;
+}
+
+/// Two numeric components whose ratios are fractions in lowest terms. Both
+/// conditions record 3: `[0, 7]` gives `HI = 3/7` and `LO = 4/7`, and
+/// `[1, 12]` gives `HI = 2/11` and `LO = 9/11`. The payouts of 106 tokens,
+/// in proofs of 64, 32, 8 and 2, each before the fee of 1:
+///
+/// `HI` of `[0, 7]` and `LO` of `[1, 12]`:
+/// - one request: floor(106 * 27 / 77) = floor(2862 / 77) = 37;
+/// - first condition, then the second: floor(106 * 3 / 7) = floor(318 / 7)
+///   = 45, and of the 44 root tokens floor(44 * 9 / 11) = 36;
+/// - second condition, then the first: floor(106 * 9 / 11) = floor(954 / 11)
+///   = 86, and of the 85 root tokens floor(85 * 3 / 7) = floor(255 / 7) = 36.
+///
+/// `LO` of `[0, 7]` and `HI` of `[1, 12]`:
+/// - one request: floor(106 * 8 / 77) = floor(848 / 77) = 11;
+/// - first condition, then the second: floor(106 * 4 / 7) = floor(424 / 7)
+///   = 60, and of the 59 root tokens floor(59 * 2 / 11) = floor(118 / 11) = 10;
+/// - second condition, then the first: floor(106 * 2 / 11) = floor(212 / 11)
+///   = 19, and of the 18 root tokens floor(18 * 4 / 7) = floor(72 / 7) = 10.
+///
+/// Without the fee, two floors also pay less than one: floor(45 * 9 / 11)
+/// = floor(86 * 3 / 7) = 36 < 37, and floor(60 * 2 / 11) = floor(19 * 4 / 7)
+/// = 10 < 11.
+#[tokio::test]
+async fn nested_redeem_of_two_numeric_components_rounds_once_per_request() {
+    const AMOUNT: u64 = 106;
+    // The legs, the payout of one request, and the payouts of the two steps
+    // when the first condition is removed first and when the second is.
+    let cases = [
+        ([(0, 7, "HI"), (1, 12, "LO")], 37, [45, 36], [86, 36]),
+        ([(0, 7, "LO"), (1, 12, "HI")], 11, [60, 10], [19, 10]),
+    ];
+    for (legs, one_request, first_removed, second_removed) in cases {
+        let mint = nested_test_mint().await;
+        let (nested, roots) = numeric_nested(&mint, legs, 3).await;
+        let regular = get_regular_keyset_id(&mint);
+        assert_payout(&mint, nested, AMOUNT, regular, one_request).await;
+        // Outputs in the root keyset of one component remove the other one.
+        for (kept, [partial, root]) in [(roots[1], first_removed), (roots[0], second_removed)] {
+            let tokens = assert_payout(&mint, nested, AMOUNT, kept, partial).await;
+            assert_payout_of(&mint, tokens, regular, root).await;
+        }
+    }
 }
 
 #[test]
