@@ -286,6 +286,35 @@ impl Id {
         condition_id: &str,
         outcome_collection_id: &str,
     ) -> Self {
+        Self::v2_from_data_nested(
+            map,
+            unit,
+            input_fee_ppk,
+            expiry,
+            &[(condition_id, outcome_collection_id)],
+        )
+    }
+
+    /// *** V2 KEYSET (nested conditional) ***
+    /// Create [`Id`] v2 for a keyset of a nested collection (NUT-CTF-split-merge).
+    /// Builds the same base preimage as `v2_from_data`, then appends
+    /// `|condition_id:{hex}|outcome_collection_id:{hex}` for every
+    /// `(condition_id, root outcome_collection_id)` pair in the given order.
+    /// The caller passes the pairs in ascending condition ID order. With one
+    /// pair this is [`Id::v2_from_data_conditional`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the SHA-256 hash prefix cannot be decoded as hex or does not
+    /// fit the fixed short-id byte length.
+    #[cfg(feature = "mint")]
+    pub fn v2_from_data_nested(
+        map: &Keys,
+        unit: &CurrencyUnit,
+        input_fee_ppk: u64,
+        expiry: Option<u64>,
+        components: &[(&str, &str)],
+    ) -> Self {
         let mut keys: Vec<(&Amount, &super::PublicKey)> = map.iter().collect();
         keys.sort_by_key(|(amt, _v)| *amt);
 
@@ -308,8 +337,10 @@ impl Id {
             }
         }
 
-        data.push_str(&format!("|condition_id:{}", condition_id));
-        data.push_str(&format!("|outcome_collection_id:{}", outcome_collection_id));
+        for (condition_id, outcome_collection_id) in components {
+            data.push_str(&format!("|condition_id:{}", condition_id));
+            data.push_str(&format!("|outcome_collection_id:{}", outcome_collection_id));
+        }
 
         let hash = Sha256::hash(data.as_bytes());
         let hex_of_hash = hex::encode(hash.to_byte_array());
@@ -1168,6 +1199,51 @@ mod test {
         let id_with_same_inputs = Id::v2_from_data(&keys, &unit, 0, Some(2059210353));
 
         assert_eq!(id_without_fee, id_with_same_inputs);
+    }
+
+    #[test]
+    fn test_v2_from_data_nested_extends_the_conditional_preimage() {
+        use bitcoin::hashes::sha256::Hash as Sha256;
+        use bitcoin::hashes::Hash;
+
+        let unit = CurrencyUnit::Sat;
+        let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let (c1, id1) = ("a1".repeat(32), "b1".repeat(32));
+        let (c2, id2) = ("a2".repeat(32), "b2".repeat(32));
+        let first = (c1.as_str(), id1.as_str());
+        let second = (c2.as_str(), id2.as_str());
+
+        let root = Id::v2_from_data_conditional(&keys, &unit, 100, Some(7), first.0, first.1);
+        assert_eq!(
+            Id::v2_from_data_nested(&keys, &unit, 100, Some(7), &[first]),
+            root
+        );
+
+        let nested = Id::v2_from_data_nested(&keys, &unit, 100, Some(7), &[first, second]);
+        let other_root = Id::v2_from_data_conditional(&keys, &unit, 100, Some(7), &c2, &id2);
+        assert_ne!(nested, root);
+        assert_ne!(nested, other_root);
+        assert_ne!(
+            Id::v2_from_data_nested(&keys, &unit, 100, Some(7), &[second, first]),
+            nested,
+            "the order of the components is part of the ID"
+        );
+
+        let base = Id::v2_from_data(&keys, &unit, 100, Some(7));
+        let mut sorted: Vec<_> = keys.iter().collect();
+        sorted.sort_by_key(|(amount, _)| *amount);
+        let mut preimage = sorted
+            .iter()
+            .map(|(amount, key)| format!("{}:{}", amount, hex::encode(key.to_bytes())))
+            .collect::<Vec<_>>()
+            .join(",");
+        preimage.push_str("|unit:sat|input_fee_ppk:100|final_expiry:7");
+        let hash = |data: &str| format!("01{}", hex::encode(Sha256::hash(data.as_bytes())));
+        assert_eq!(base.to_string(), hash(&preimage));
+        preimage.push_str(&format!(
+            "|condition_id:{c1}|outcome_collection_id:{id1}|condition_id:{c2}|outcome_collection_id:{id2}"
+        ));
+        assert_eq!(nested.to_string(), hash(&preimage));
     }
 
     #[test]

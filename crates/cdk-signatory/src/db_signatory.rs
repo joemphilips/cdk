@@ -566,6 +566,29 @@ impl Signatory for DbSignatory {
     }
 
     #[cfg(feature = "conditional-tokens")]
+    #[tracing::instrument(skip(self))]
+    async fn prepare_nested_keyset(
+        &self,
+        args: crate::signatory::PrepareNestedKeysetArguments,
+    ) -> Result<PreparedConditionalKeySet, Error> {
+        let (keyset, info) = crate::common::create_nested_keyset(
+            &self.secp_ctx,
+            self.xpriv,
+            args.unit,
+            &args.components,
+            &args.nested_collection_id,
+            &args.amounts,
+            args.input_fee_ppk,
+            args.final_expiry,
+        )?;
+        let public = (&(info.clone(), keyset)).into();
+        Ok(PreparedConditionalKeySet {
+            keyset: public,
+            info,
+        })
+    }
+
+    #[cfg(feature = "conditional-tokens")]
     async fn reload_keysets_from_storage(&self) -> Result<(), Error> {
         self.load_keys_from_db().await
     }
@@ -1816,5 +1839,98 @@ mod test {
             .publish_snapshot(epoch + 1, HashMap::new(), Vec::new(), vec![incomplete])
             .is_err());
         assert_eq!(signer.keysets.load().epoch, Some(epoch));
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[tokio::test]
+    async fn nested_keyset_signs_after_reload_and_restart() {
+        use cdk_common::database::mint::{ConditionsDatabase, Database};
+        use cdk_common::dhke::{blind_message, construct_proofs};
+        use cdk_common::nuts::nut_ctf::NestedComponent;
+        use cdk_common::secret::Secret;
+
+        use crate::signatory::PrepareNestedKeysetArguments;
+
+        let store = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let seed = [38; 32];
+        let signer = DbSignatory::new(store.clone(), &seed, Default::default(), Default::default())
+            .await
+            .unwrap();
+        let mut components = Vec::new();
+        for (condition, collection) in [("a1", "b1"), ("a2", "b2")] {
+            let condition_id = condition.repeat(32);
+            store
+                .add_condition(cdk_common::mint::StoredCondition {
+                    condition_id: condition_id.clone(),
+                    threshold: 1,
+                    tags_json: "[]".to_string(),
+                    announcements_json: "[\"deadbeef\"]".to_string(),
+                    collateral: Some(CurrencyUnit::Sat),
+                    attestation_status: "pending".to_string(),
+                    winning_outcome: None,
+                    attested_at: None,
+                    oracle_sigs: None,
+                    created_at: 1,
+                    condition_type: "enum".to_string(),
+                    lo_bound: None,
+                    hi_bound: None,
+                    precision: None,
+                })
+                .await
+                .unwrap();
+            components.push(NestedComponent {
+                condition_id,
+                outcome_collection: "YES".to_string(),
+                outcome_collection_id: collection.repeat(32),
+            });
+        }
+        let nested_collection_id = "ee".repeat(32);
+        let args = PrepareNestedKeysetArguments {
+            unit: CurrencyUnit::Sat,
+            components: components.clone(),
+            nested_collection_id: nested_collection_id.clone(),
+            amounts: vec![1, 2, 4],
+            input_fee_ppk: 1,
+            final_expiry: None,
+        };
+        let prepared = signer.prepare_nested_keyset(args.clone()).await.unwrap();
+        let again = signer.prepare_nested_keyset(args).await.unwrap();
+        assert_eq!(prepared.info.id, again.info.id);
+        assert_eq!(prepared.keyset.keys, again.keyset.keys);
+
+        let mut tx = Database::begin_transaction(&*store).await.unwrap();
+        tx.add_nested_conditional_keyset(
+            prepared.info.clone(),
+            &nested_collection_id,
+            &components,
+            1,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        signer.reload_keysets_from_storage().await.unwrap();
+        let restarted =
+            DbSignatory::new(store.clone(), &seed, Default::default(), Default::default())
+                .await
+                .unwrap();
+
+        for signer in [&signer, &restarted] {
+            let keys = signer
+                .keysets()
+                .await
+                .unwrap()
+                .keysets
+                .into_iter()
+                .find(|keyset| keyset.id == prepared.info.id)
+                .expect("nested keyset is loaded")
+                .keys;
+            assert_eq!(keys, prepared.keyset.keys);
+            let secret = Secret::generate();
+            let (blinded, r) = blind_message(&secret.to_bytes(), None).unwrap();
+            let message = BlindedMessage::new(Amount::from(2), prepared.info.id, blinded);
+            let signatures = signer.blind_sign(vec![message]).await.unwrap();
+            let proofs = construct_proofs(signatures, vec![r], vec![secret], &keys).unwrap();
+            signer.verify_proofs(proofs).await.unwrap();
+        }
     }
 }
