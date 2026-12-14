@@ -2449,6 +2449,20 @@ pub struct StoredCondition {
     pub precision: Option<i32>,
 }
 
+/// An active conditional keyset found by its outcome collection ID (NUT-CTF).
+#[cfg(feature = "conditional-tokens")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredConditionalKeyset {
+    /// Keyset ID
+    pub keyset_id: Id,
+    /// Collateral unit
+    pub unit: CurrencyUnit,
+    /// Number of components: 1 for a root keyset
+    pub depth: usize,
+    /// Components in ascending condition ID order; a root keyset has one
+    pub components: Vec<cashu::nuts::nut_ctf::NestedComponent>,
+}
+
 #[cfg(feature = "conditional-tokens")]
 fn default_condition_type() -> String {
     "enum".to_string()
