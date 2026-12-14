@@ -4188,6 +4188,41 @@ engine = "sqlite"
         let _ = fs::remove_file(&seed_file);
     }
 
+    /// `mint_info.ctf_max_depth` reaches the mint info only above the default
+    /// depth of 1. A depth of 0 is refused at startup.
+    #[cfg(all(feature = "sqlite", feature = "conditional-tokens"))]
+    #[tokio::test]
+    async fn ctf_max_depth_setting_reaches_mint_info() {
+        use cdk_sqlite::mint::memory;
+
+        let mut advertised = Vec::new();
+        for configured in [None, Some(1), Some(2), Some(255)] {
+            let mut settings = config::Settings::default();
+            settings.mint_info.ctf_max_depth = configured;
+            validate_ctf_config(&settings).expect("valid depth");
+            let database = Arc::new(memory::empty().await.expect("in-memory database"));
+            let info = configure_basic_info(&settings, MintBuilder::new(database))
+                .expect("basic info")
+                .current_mint_info();
+            advertised.push(info.nuts.nut_ctf_split_merge);
+        }
+        // The default depth leaves the mint info as it is without the setting.
+        assert_eq!(advertised[1], advertised[0]);
+        let depth = |index: usize| {
+            advertised[index]
+                .as_ref()
+                .map(|settings| settings.max_depth())
+        };
+        assert_eq!(depth(2), Some(2));
+        assert_eq!(depth(3), Some(255));
+        assert_ne!(advertised[2], advertised[0]);
+
+        let mut settings = config::Settings::default();
+        settings.mint_info.ctf_max_depth = Some(0);
+        let error = validate_ctf_config(&settings).expect_err("depth 0");
+        assert!(error.to_string().contains("ctf_max_depth"));
+    }
+
     #[test]
     fn apply_seed_file_rejects_empty_seed_file() {
         let seed_file = temp_seed_file("empty_seed_file");
