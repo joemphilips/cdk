@@ -1098,19 +1098,27 @@ impl Run {
 
     /// Issued less redeemed in the mint's database equals the holdings, for
     /// every keyset. With unchanged holdings, a rejection changed no total.
+    /// Keysets are compared by ID: two keysets can have the same name.
     async fn check_books(&self, context: &str) {
         let mut books = BTreeMap::new();
         for totals in self.mint.localstore().get_keyset_totals().await.unwrap() {
             let (issued, redeemed) = (totals.issued.to_u64(), totals.redeemed.to_u64());
             let outstanding = issued.checked_sub(redeemed).expect(context);
             if outstanding > 0 {
-                books.insert(self.model.name(&totals.keyset_id), outstanding);
+                books.insert(totals.keyset_id, outstanding);
             }
         }
         let held = self.held.iter().filter(|(_, proofs)| !proofs.is_empty());
-        let held = held.map(|(id, proofs)| (self.model.name(id), amount(proofs)));
-        let held: BTreeMap<String, u64> = held.collect();
-        assert_eq!(books, held, "{context}: the books");
+        let held: BTreeMap<Id, u64> = held.map(|(id, proofs)| (*id, amount(proofs))).collect();
+        let ids: BTreeSet<&Id> = books.keys().chain(held.keys()).collect();
+        let differ = ids.into_iter().filter(|id| books.get(*id) != held.get(*id));
+        let differ = differ.map(|id| {
+            let (name, book, hold) = (self.model.name(id), books.get(id), held.get(id));
+            format!("{name} ({id}): books {book:?}, held {hold:?}")
+        });
+        let differ: Vec<String> = differ.collect();
+        let message = differ.join("; ");
+        assert!(differ.is_empty(), "{context}: the books: {message}");
     }
 
     /// The holdings and what the mint kept are worth the deposits `D` in
@@ -1139,7 +1147,9 @@ impl Run {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn solvency_holds_over_random_operations() {
     let factor = std::env::var("CTF_PROPERTY_CASES").ok();
-    let factor: u64 = factor.and_then(|factor| factor.parse().ok()).unwrap_or(1);
+    // A factor below one counts as one.
+    let factor = factor.and_then(|factor| factor.parse::<u64>().ok());
+    let factor = factor.unwrap_or(1).max(1);
     let runs = (0..SEEDS * factor).map(|seed| tokio::spawn(run(seed)));
     // Wait for every seed before the first failure is reported: the end of
     // the test stops the other mints in the middle of a request.
