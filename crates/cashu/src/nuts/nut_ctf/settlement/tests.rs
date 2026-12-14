@@ -1362,6 +1362,215 @@ fn standalone_range_authorization_validates_without_a_selection() {
     );
 }
 
+#[test]
+fn joint_request_round_trips_with_condition_ids_only() {
+    let request = joint_request(&["11", "22"]);
+    let encoded = serde_json::to_value(&request).expect("serializable joint request");
+    assert_eq!(
+        encoded["condition_ids"],
+        json!(["11".repeat(32), "22".repeat(32)])
+    );
+    assert!(encoded.get("condition_id").is_none());
+    assert!(encoded.get("parent_collection_id").is_none());
+    let bytes = serde_json::to_vec(&encoded).expect("serializable request");
+    let decoded = CtfJointSettlementRequest::decode(&bytes, limits()).expect("joint request");
+    assert_eq!(decoded, request);
+    assert_eq!(decoded.condition_ids().len(), 2);
+    assert_eq!(decoded.settlement().condition_id, decoded.joint_id());
+    assert!(decoded.settlement().parent_collection_id.is_zero());
+
+    let mut zero_parent = encoded.clone();
+    zero_parent["parent_collection_id"] = json!("00".repeat(32));
+    assert_eq!(decode_joint(&zero_parent), Ok(request));
+    let mut nested_parent = encoded.clone();
+    nested_parent["parent_collection_id"] = json!("01".repeat(32));
+    assert_eq!(
+        decode_joint(&nested_parent),
+        Err(Error::NonRootParentCollection)
+    );
+    // The decoder of a settlement on one condition never reads the list.
+    assert!(matches!(
+        CtfSettlementRequest::decode(&bytes, limits()),
+        Err(Error::Json(_))
+    ));
+}
+
+#[test]
+fn joint_request_rejects_a_malformed_condition_list() {
+    let (low, high) = ("11".repeat(32), "22".repeat(32));
+    let valid = serde_json::to_value(joint_request(&["11", "22"])).expect("joint request");
+    let mut cases = [
+        json!([low.clone()]),
+        json!([]),
+        json!([high.clone(), low.clone()]),
+        json!([low.clone(), low.clone()]),
+        json!([low.clone(), "AA".repeat(32)]),
+        json!([low.clone(), "22".repeat(31)]),
+        json!([low.clone(), 22]),
+        json!(low.clone()),
+        Value::Null,
+    ]
+    .into_iter()
+    .map(|condition_ids| {
+        let mut request = valid.clone();
+        request["condition_ids"] = condition_ids;
+        request
+    })
+    .collect::<Vec<_>>();
+    for condition_id in [json!(low), Value::Null] {
+        let mut both = valid.clone();
+        both["condition_id"] = condition_id;
+        cases.push(both);
+    }
+    for request in cases {
+        assert_eq!(
+            decode_joint(&request),
+            Err(Error::InvalidConditionIds),
+            "{request}"
+        );
+    }
+
+    // The bound applies to the raw array, before any element is decoded.
+    let mut too_many = valid.clone();
+    too_many["condition_ids"] = json!(vec![0; 256]);
+    assert_eq!(decode_joint(&too_many), Err(Error::TooManyConditions));
+    let participants = joint_request(&["11", "22"])
+        .settlement()
+        .participants
+        .clone();
+    let ids = (0..=255u8)
+        .map(|byte| CanonicalHash::from_bytes([byte; 32]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        CtfJointSettlementRequest::new(ids[..255].to_vec(), participants.clone(), None)
+            .map(|request| request.condition_ids().len()),
+        Ok(255)
+    );
+    assert_eq!(
+        CtfJointSettlementRequest::new(ids, participants, None),
+        Err(Error::TooManyConditions)
+    );
+}
+
+/// `joint_id`, `request_digest` and `coordinator_digest` were computed with
+/// Python `hashlib` from the JSON of the request: a BIP-340 tagged SHA-256,
+/// canonical JSON with sorted keys and decimal-string amounts, and the
+/// canonical bytes `joint_id || 32 zero bytes || participant records`. The
+/// same script reproduces the single-condition vector `48f6e7b0...`.
+#[test]
+fn joint_digests_have_independent_vectors() {
+    let ids = [[0x11; 32], [0x22; 32]];
+    assert_eq!(
+        CanonicalHash::from_bytes(crate::nuts::nut_ctf::compute_joint_id(&ids)).to_string(),
+        JOINT_ID
+    );
+    let mut request = joint_request(&["11", "22"]);
+    assert_eq!(request.joint_id().to_string(), JOINT_ID);
+    assert_eq!(
+        request.request_digest().expect("digest").to_string(),
+        JOINT_REQUEST_DIGEST
+    );
+
+    let mut participants = request.settlement().participants.clone();
+    bind_participant(&mut participants[0], COORDINATOR_KEY);
+    request = CtfJointSettlementRequest::new(request.condition_ids().to_vec(), participants, None)
+        .expect("joint request");
+    assert_eq!(
+        request.coordinator_digest().expect("digest").to_string(),
+        JOINT_COORDINATOR_DIGEST
+    );
+
+    // The digests of a settlement on one condition are unchanged, and differ
+    // from those of a joint settlement over a list that starts with it.
+    let single = valid_standard_request();
+    assert_eq!(
+        single.request_digest().expect("digest").to_string(),
+        "48f6e7b04945ed9fd11700f14740ca13714de6b7c68f45183e60df2565ef6c26"
+    );
+    let joint = joint_request(&["11", "22"]);
+    assert_eq!(joint.settlement().participants, single.participants);
+    assert_ne!(
+        joint.request_digest().expect("digest"),
+        single.request_digest().expect("digest")
+    );
+    assert_ne!(
+        joint.request_digest().expect("digest"),
+        joint_request(&["11", "33"])
+            .request_digest()
+            .expect("digest")
+    );
+}
+
+#[test]
+fn joint_coordinator_signature_commits_to_the_condition_list() {
+    let bound = |request: CtfJointSettlementRequest| {
+        let mut participants = request.settlement().participants.clone();
+        bind_participant(&mut participants[0], COORDINATOR_KEY);
+        CtfJointSettlementRequest::new(request.condition_ids().to_vec(), participants, None)
+            .expect("joint request")
+    };
+    let request = bound(joint_request(&["11", "22"]));
+    let signed = request
+        .clone()
+        .with_coordinator_sig(Some(coordinator_signature(
+            request.coordinator_digest().expect("digest"),
+        )));
+    signed
+        .settlement()
+        .verify_coordinator_authentication()
+        .expect("joint coordinator signature");
+
+    let mut single = valid_standard_request();
+    bind_participant(&mut single.participants[0], COORDINATOR_KEY);
+    let other_list = bound(joint_request(&["11", "33"]));
+    for digest in [
+        single.coordinator_digest().expect("digest"),
+        other_list.coordinator_digest().expect("digest"),
+    ] {
+        let forged = request
+            .clone()
+            .with_coordinator_sig(Some(coordinator_signature(digest)));
+        assert_eq!(
+            forged.settlement().verify_coordinator_authentication(),
+            Err(Error::CoordinatorAuthentication)
+        );
+    }
+}
+
+const JOINT_ID: &str = "26d74d0805797f971ae7c514f2ad34f54b5093e4f234ffef278d7ae1b6961c04";
+const JOINT_REQUEST_DIGEST: &str =
+    "04aa6f2e1551f0e0de1bd3caa58e15e1dc6dcffcd2262f654d6299cf64347be6";
+const JOINT_COORDINATOR_DIGEST: &str =
+    "1294e2029c37c5f59df0391eeec973a902f78c342dbe45ead60e610e25d273f9";
+
+/// A joint settlement over conditions whose IDs repeat these bytes, with the
+/// participants of [`valid_standard_request`].
+fn joint_request(condition_bytes: &[&str]) -> CtfJointSettlementRequest {
+    let condition_ids = condition_bytes
+        .iter()
+        .map(|byte| CanonicalHash::parse(&byte.repeat(32), "condition_ids").expect("hash"))
+        .collect();
+    CtfJointSettlementRequest::new(condition_ids, valid_standard_request().participants, None)
+        .expect("joint request")
+}
+
+fn decode_joint(request: &Value) -> Result<CtfJointSettlementRequest, Error> {
+    CtfJointSettlementRequest::decode(
+        &serde_json::to_vec(request).expect("serializable request"),
+        limits(),
+    )
+}
+
+fn coordinator_signature(digest: CanonicalHash) -> bitcoin::secp256k1::schnorr::Signature {
+    let secp = Secp256k1::new();
+    let mut secret_bytes = [0; 32];
+    secret_bytes[31] = 3;
+    let secret_key = SecretKey::from_slice(&secret_bytes).expect("coordinator secret");
+    let keypair = Keypair::from_secret_key(&secp, &secret_key);
+    let message = Message::from_digest(digest.to_bytes());
+    secp.sign_schnorr_with_aux_rand(&message, &keypair, &[0; 32])
+}
+
 fn limits() -> CtfSettlementLimits {
     CtfSettlementLimits {
         max_request_bytes: 16 * 1024,

@@ -22,12 +22,12 @@ const SPLIT: [(&str, u64); 3] = [("PARTY_A∧HI", 99), ("PARTY_A∧LO", 99), ("P
 /// Registered conditions and their keysets. A root keyset is named by its
 /// collection, a nested keyset by its components joined with `∧`, and the
 /// regular keyset by `*`.
-struct Joint {
+pub(super) struct Joint {
     /// Condition IDs in registration order.
-    registered: Vec<String>,
+    pub(super) registered: Vec<String>,
     /// Condition IDs in ascending order.
-    condition_ids: Vec<String>,
-    keysets: HashMap<String, Id>,
+    pub(super) condition_ids: Vec<String>,
+    pub(super) keysets: HashMap<String, Id>,
     /// The map key of each keyset: `*` or its stored outcome collection ID.
     keys: HashMap<String, String>,
 }
@@ -60,7 +60,7 @@ impl Joint {
     }
 }
 
-async fn joint_fixture(
+pub(super) async fn joint_fixture(
     mint: &Mint,
     conditions: Vec<(String, HashMap<String, Id>)>,
     nested: &[&[&str]],
@@ -101,12 +101,12 @@ async fn key_of(mint: &Mint, name: &str, keyset: Id) -> String {
 }
 
 /// Condition `E` of the joint examples.
-async fn election(mint: &Mint) -> (String, HashMap<String, Id>) {
+pub(super) async fn election(mint: &Mint) -> (String, HashMap<String, Id>) {
     register_test_condition_with_event(mint, &["PARTY_A", "PARTY_B"], None, "joint-election").await
 }
 
 /// Condition `C` with the atoms `HI` and `LO`: numeric, or enum with these outcomes.
-async fn range(mint: &Mint, numeric: bool) -> (String, HashMap<String, Id>) {
+pub(super) async fn range(mint: &Mint, numeric: bool) -> (String, HashMap<String, Id>) {
     if numeric {
         register_numeric_condition(mint, 0, 100_000).await
     } else {
@@ -115,7 +115,7 @@ async fn range(mint: &Mint, numeric: bool) -> (String, HashMap<String, Id>) {
 }
 
 /// `max_depth = 2`, `E`, `C`, and the nested keysets of the joint examples.
-async fn example_fixture(mint: &Mint, numeric: bool) -> Joint {
+pub(super) async fn example_fixture(mint: &Mint, numeric: bool) -> Joint {
     set_max_depth(mint, 2).await;
     let conditions = vec![election(mint).await, range(mint, numeric).await];
     let nested: &[&[&str]] = &[&["PARTY_A", "HI"], &["PARTY_A", "LO"], &["PARTY_B", "HI"]];
@@ -123,7 +123,7 @@ async fn example_fixture(mint: &Mint, numeric: bool) -> Joint {
 }
 
 /// Collateral proofs of each amount, from one mint quote and one swap.
-async fn collateral<const N: usize>(mint: &Mint, amounts: [u64; N]) -> [Proofs; N] {
+pub(super) async fn collateral<const N: usize>(mint: &Mint, amounts: [u64; N]) -> [Proofs; N] {
     let regular = get_regular_keyset_id(mint);
     let premints = amounts.map(|amount| create_premint(mint, regular, Amount::from(amount)));
     let outputs = premints.iter().flat_map(|(outputs, _)| outputs.clone());
@@ -185,7 +185,7 @@ async fn rejection(mint: &Mint, request: CtfJointConvertRequest) -> ErrorCode {
     code(error)
 }
 
-async fn assert_unspent(mint: &Mint, proofs: &Proofs) {
+pub(super) async fn assert_unspent(mint: &Mint, proofs: &Proofs) {
     let ys = proofs.ys().unwrap();
     let states = mint.localstore().get_proofs_states(&ys).await.unwrap();
     assert!(states.iter().all(Option::is_none), "{states:?}");

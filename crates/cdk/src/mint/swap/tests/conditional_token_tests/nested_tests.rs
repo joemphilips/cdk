@@ -126,7 +126,10 @@ pub(super) async fn store_mismatched_keyset(
 }
 
 /// One bare settlement record with its inputs in canonical order.
-fn bare_record(mut inputs: Proofs, outputs: Vec<BlindedMessage>) -> CtfSettlementParticipant {
+pub(super) fn bare_record(
+    mut inputs: Proofs,
+    outputs: Vec<BlindedMessage>,
+) -> CtfSettlementParticipant {
     inputs.sort_by_key(|proof| (proof.keyset_id.to_string(), proof.secret.to_string()));
     CtfSettlementParticipant {
         inputs,

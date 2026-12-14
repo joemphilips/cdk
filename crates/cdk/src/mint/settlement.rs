@@ -5,18 +5,22 @@ use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use cdk_common::database::mint::CtfSettlementReplay;
-use cdk_common::nuts::nut00::{BlindedMessage, Proofs, ProofsMethods};
+use cdk_common::mint::StoredCondition;
+use cdk_common::nuts::nut00::{BlindedMessage, Proof, Proofs, ProofsMethods};
 use cdk_common::nuts::nut02::Id;
 use cdk_common::nuts::nut_ctf::settlement::{
     validate_ctf_range_authorization as validate_range_protocol, CanonicalHash,
-    CtfSettlementRequest, CtfSettlementResponse, Error as SettlementError,
-    NutCtfSettlementSettings, NutCtfSettlementSettingsError, OutputConflicts, ParticipantMode,
-    PayToUnlockAuthorization, PoolManifest,
+    CtfJointSettlementRequest, CtfSettlementRequest, CtfSettlementResponse,
+    Error as SettlementError, NutCtfSettlementSettings, NutCtfSettlementSettingsError,
+    OutputConflicts, ParticipantMode, PayToUnlockAuthorization, PoolManifest,
 };
-use cdk_common::State;
+use cdk_common::{CurrencyUnit, State};
 
 use super::conditions::STATUS_PENDING;
-use super::ctf_conservation::{CtfCoverageResolver, OutcomeConservation, ResolvedCoverage};
+use super::ctf_conservation::{
+    CtfCoverageResolver, JointConservation, JointCoverage, JointCoverageResolver,
+    OutcomeConservation, ResolvedCoverage,
+};
 use super::swap::atomic::{
     execute_atomic_ctf_settlement, reject_atomic_ctf_settlement, CtfSettlementOutcome,
 };
@@ -26,7 +30,12 @@ use crate::Error;
 
 /// Prepared facts required by a later atomic multi-party settlement execution.
 pub(super) struct PreparedCtfSettlement {
+    /// The condition whose row the commit locks first: the condition of a
+    /// settlement on one condition, or the lowest listed condition.
     pub(super) condition_id: String,
+    /// The other listed conditions of a joint settlement, in ascending order.
+    /// Empty for a settlement on one condition.
+    pub(super) further_condition_ids: Vec<String>,
     pub(super) participant_output_ranges: Vec<Range<usize>>,
     pub(super) inputs: Proofs,
     pub(super) outputs: Vec<BlindedMessage>,
@@ -43,14 +52,152 @@ pub(super) struct PreparedCtfSettlement {
 /// The result of preparation before the settlement commit transaction starts.
 pub(super) enum CtfSettlementPreparation {
     /// The settlement can enter its commit transaction.
-    Ready(PreparedCtfSettlement),
+    Ready(Box<PreparedCtfSettlement>),
     /// The request reached its earliest authorization expiry before first commit.
     Expired {
-        /// The condition that supplies the shared commit-or-reject lock.
-        condition_id: String,
+        /// The conditions, in ascending order, that supply the shared
+        /// commit-or-reject locks.
+        condition_ids: Vec<String>,
         /// The earliest authorization expiry in the request.
         cutoff: u64,
     },
+}
+
+/// The conditions of a settlement: one, or the listed conditions of a joint
+/// settlement (NUT-CTF-settle), in ascending order.
+enum SettlementConditions {
+    One(String),
+    Joint(Vec<String>),
+}
+
+impl SettlementConditions {
+    fn ids(&self) -> &[String] {
+        match self {
+            Self::One(condition_id) => std::slice::from_ref(condition_id),
+            Self::Joint(condition_ids) => condition_ids,
+        }
+    }
+}
+
+/// Resolves the keysets of a settlement to their cover: of the outcomes of
+/// one condition, or of the joint outcomes of the listed conditions.
+enum SettlementResolver<'a> {
+    One(CtfCoverageResolver<'a>),
+    Joint(JointCoverageResolver<'a>),
+}
+
+/// The cover of one keyset of a settlement.
+enum SettlementCover {
+    One(ResolvedCoverage),
+    Joint {
+        cover: JointCoverage,
+        conditional: bool,
+    },
+}
+
+/// Input and output value of every outcome, or of every joint outcome.
+enum SettlementConservation {
+    One(OutcomeConservation),
+    Joint(JointConservation),
+}
+
+impl<'a> SettlementResolver<'a> {
+    fn new(
+        mint: &'a Mint,
+        scope: &SettlementConditions,
+        conditions: &'a [StoredCondition],
+    ) -> Result<Self, CtfSettlementError> {
+        match (scope, conditions) {
+            (SettlementConditions::One(_), [condition]) => {
+                CtfCoverageResolver::new(mint, condition).map(Self::One)
+            }
+            (SettlementConditions::Joint(_), _) => {
+                JointCoverageResolver::new(mint, conditions).map(Self::Joint)
+            }
+            _ => Err(Error::Internal),
+        }
+        .map_err(coverage_error)
+    }
+
+    fn check_collateral_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
+        match self {
+            Self::One(resolver) => resolver.check_collateral_unit(unit),
+            Self::Joint(resolver) => resolver.check_collateral_unit(unit),
+        }
+    }
+
+    /// With `active_at`, the keyset must be active then. Without it, a known
+    /// historical keyset passes, for a terminal cutoff rejection.
+    async fn resolve(&self, keyset: &Id, active_at: Option<u64>) -> Result<SettlementCover, Error> {
+        match self {
+            Self::One(resolver) => match active_at {
+                Some(now) => resolver.resolve_keyset_at(keyset, now).await,
+                None => resolver.resolve_keyset_historically(keyset).await,
+            }
+            .map(SettlementCover::One),
+            Self::Joint(resolver) => {
+                let (cover, conditional) = resolver.resolve_keyset(None, keyset, active_at).await?;
+                Ok(SettlementCover::Joint { cover, conditional })
+            }
+        }
+    }
+
+    fn conservation(&self) -> SettlementConservation {
+        match self {
+            Self::One(resolver) => {
+                SettlementConservation::One(OutcomeConservation::new(resolver.outcomes()))
+            }
+            Self::Joint(resolver) => {
+                SettlementConservation::Joint(JointConservation::new(resolver))
+            }
+        }
+    }
+}
+
+impl SettlementCover {
+    fn is_conditional(&self) -> bool {
+        match self {
+            Self::One(coverage) => coverage.is_conditional(),
+            Self::Joint { conditional, .. } => *conditional,
+        }
+    }
+}
+
+impl SettlementConservation {
+    fn add_input(&mut self, cover: &SettlementCover, proof: &Proof) -> Result<(), Error> {
+        let proofs = std::slice::from_ref(proof);
+        match (self, cover) {
+            (Self::One(balance), SettlementCover::One(cover)) => balance.add_inputs(cover, proofs),
+            (Self::Joint(balance), SettlementCover::Joint { cover, .. }) => {
+                balance.add_inputs(cover, proofs)
+            }
+            _ => Err(Error::Internal),
+        }
+    }
+
+    fn add_output(
+        &mut self,
+        cover: &SettlementCover,
+        output: &BlindedMessage,
+    ) -> Result<(), Error> {
+        let outputs = std::slice::from_ref(output);
+        match (self, cover) {
+            (Self::One(balance), SettlementCover::One(cover)) => {
+                balance.add_outputs(cover, outputs)
+            }
+            (Self::Joint(balance), SettlementCover::Joint { cover, .. }) => {
+                balance.add_outputs(cover, outputs)
+            }
+            _ => Err(Error::Internal),
+        }
+    }
+
+    fn validate_multi_party(&self, fee: u64) -> Result<(), Error> {
+        match self {
+            Self::One(balance) => balance.validate_multi_party(fee),
+            Self::Joint(balance) => balance.validate_multi_party(fee),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,6 +279,7 @@ impl Mint {
         let condition_id = condition_id.to_string();
         let condition = self.load_pending_condition(&condition_id).await?;
         let resolver = CtfCoverageResolver::new(self, &condition).map_err(coverage_error)?;
+        let resolver = SettlementResolver::One(resolver);
         let expiry_ceiling = self
             .range_authorization_expiry_ceiling(&condition_id, settings, now)
             .await?;
@@ -150,6 +298,38 @@ impl Mint {
     pub async fn process_ctf_settlement(
         &self,
         request: &CtfSettlementRequest,
+        settings: NutCtfSettlementSettings,
+        now: u64,
+    ) -> Result<CtfSettlementResponse, CtfSettlementError> {
+        let conditions = SettlementConditions::One(request.condition_id.to_string());
+        self.settle(request, &conditions, settings, now).await
+    }
+
+    /// Atomically execute or replay one joint settlement over two or more
+    /// conditions (NUT-CTF-settle). It is the settlement of
+    /// [`CtfJointSettlementRequest::settlement`] with the listed conditions in
+    /// place of its one condition.
+    pub async fn process_ctf_joint_settlement(
+        &self,
+        request: &CtfJointSettlementRequest,
+        settings: NutCtfSettlementSettings,
+        now: u64,
+    ) -> Result<CtfSettlementResponse, CtfSettlementError> {
+        // Before any other read: with the default max_depth of 1, a mint
+        // serves no joint settlement.
+        if request.condition_ids().len() > self.ctf_max_depth().await? {
+            return Err(Error::InvalidParentCollectionOrDepth.into());
+        }
+        let condition_ids = request.condition_ids().iter().map(ToString::to_string);
+        let conditions = SettlementConditions::Joint(condition_ids.collect());
+        self.settle(request.settlement(), &conditions, settings, now)
+            .await
+    }
+
+    async fn settle(
+        &self,
+        request: &CtfSettlementRequest,
+        conditions: &SettlementConditions,
         settings: NutCtfSettlementSettings,
         now: u64,
     ) -> Result<CtfSettlementResponse, CtfSettlementError> {
@@ -177,11 +357,11 @@ impl Mint {
 
         let _keyset_snapshot = self.ctf_keyset_lifecycle.read().await;
         match self
-            .prepare_ctf_settlement_for_execution(request, settings, now)
+            .prepare_ctf_settlement_for_execution(request, conditions, settings, now)
             .await?
         {
             CtfSettlementPreparation::Ready(prepared) => {
-                match execute_atomic_ctf_settlement(self, request_digest, prepared)
+                match execute_atomic_ctf_settlement(self, request_digest, *prepared)
                     .await
                     .map_err(CtfSettlementError::Mint)?
                 {
@@ -198,11 +378,11 @@ impl Mint {
                 }
             }
             CtfSettlementPreparation::Expired {
-                condition_id,
+                condition_ids,
                 cutoff,
             } => {
                 let replay =
-                    reject_atomic_ctf_settlement(self, &condition_id, request_digest, cutoff, now)
+                    reject_atomic_ctf_settlement(self, &condition_ids, request_digest, cutoff, now)
                         .await
                         .map_err(CtfSettlementError::Mint)?
                         .ok_or(CtfSettlementError::AuthorizationExpiredUnrecorded)?;
@@ -235,20 +415,25 @@ impl Mint {
         settings: NutCtfSettlementSettings,
         now: u64,
     ) -> Result<PreparedCtfSettlement, CtfSettlementError> {
+        let conditions = SettlementConditions::One(request.condition_id.to_string());
         match self
-            .prepare_ctf_settlement_for_execution(request, settings, now)
+            .prepare_ctf_settlement_for_execution(request, &conditions, settings, now)
             .await?
         {
-            CtfSettlementPreparation::Ready(prepared) => Ok(prepared),
+            CtfSettlementPreparation::Ready(prepared) => Ok(*prepared),
             CtfSettlementPreparation::Expired { .. } => {
                 Err(CtfSettlementError::AuthorizationExpired)
             }
         }
     }
 
+    /// Prepare `request` over `conditions`. A joint settlement differs from a
+    /// settlement on one condition only in its conditions, its keyset cover,
+    /// its outcomes and its expiry bound.
     async fn prepare_ctf_settlement_for_execution(
         &self,
         request: &CtfSettlementRequest,
+        conditions: &SettlementConditions,
         settings: NutCtfSettlementSettings,
         now: u64,
     ) -> Result<CtfSettlementPreparation, CtfSettlementError> {
@@ -259,17 +444,15 @@ impl Mint {
         request.verify_coordinator_authentication()?;
         let authorizations = request.validated_authorizations(limits)?;
         validate_individual_conditions(request)?;
-        let condition_id = request.condition_id.to_string();
         let cutoff = authorization_cutoff(&authorizations);
         let expired_cutoff = cutoff.filter(|cutoff| *cutoff <= now);
-        let condition = self.load_condition(&condition_id).await?;
-        if expired_cutoff.is_none() && condition.attestation_status != STATUS_PENDING {
-            return Err(Error::ConvertNotPermitted.into());
-        }
-        let resolver = CtfCoverageResolver::new(self, &condition).map_err(coverage_error)?;
-        if expired_cutoff.is_none() {
+        let stored = self
+            .load_settlement_conditions(conditions.ids(), expired_cutoff.is_none())
+            .await?;
+        let resolver = SettlementResolver::new(self, conditions, &stored)?;
+        if let (None, SettlementConditions::One(condition_id)) = (expired_cutoff, conditions) {
             let effective_expiry_ceiling = self
-                .settlement_expiry_ceiling(&condition_id, settings, now)
+                .settlement_expiry_ceiling(condition_id, settings, now)
                 .await?;
             validate_authorization_expiry_ceiling(&authorizations, effective_expiry_ceiling)?;
         }
@@ -279,10 +462,19 @@ impl Mint {
                 self.validate_manifest_denominations(manifest)?;
             }
         }
-        let coverages = self
-            .resolve_settlement_keysets(request, &resolver, expired_cutoff.is_none().then_some(now))
+        let (coverages, conditional_expiries) = self
+            .resolve_involved_keysets(
+                involved_keysets(request),
+                &resolver,
+                expired_cutoff.is_none().then_some(now),
+            )
             .await?;
-        let flat = flatten_settlement(request, &coverages, resolver.outcomes())?;
+        if let (None, SettlementConditions::Joint(_)) = (expired_cutoff, conditions) {
+            let ceiling =
+                joint_expiry_ceiling(conditional_expiries, now, settings.max_expiry_seconds())?;
+            validate_authorization_expiry_ceiling(&authorizations, ceiling)?;
+        }
+        let flat = flatten_settlement(request, &coverages, resolver.conservation())?;
         self.validate_output_denominations(&flat.outputs)?;
         let fee = self.get_proofs_fee(&flat.inputs).await?;
         flat.conservation.validate_multi_party(fee.total.into())?;
@@ -300,13 +492,18 @@ impl Mint {
 
         if let Some(cutoff) = expired_cutoff {
             return Ok(CtfSettlementPreparation::Expired {
-                condition_id,
+                condition_ids: conditions.ids().to_vec(),
                 cutoff,
             });
         }
 
-        Ok(CtfSettlementPreparation::Ready(PreparedCtfSettlement {
-            condition_id,
+        let (condition_id, further_condition_ids) = conditions
+            .ids()
+            .split_first()
+            .ok_or(CtfSettlementError::Mint(Error::Internal))?;
+        let prepared = PreparedCtfSettlement {
+            condition_id: condition_id.clone(),
+            further_condition_ids: further_condition_ids.to_vec(),
             participant_output_ranges: flat.output_ranges,
             inputs: flat.inputs,
             outputs: flat.outputs,
@@ -314,7 +511,8 @@ impl Mint {
             output_verification,
             fee,
             cutoff,
-        }))
+        };
+        Ok(CtfSettlementPreparation::Ready(Box::new(prepared)))
     }
 
     async fn load_pending_condition(
@@ -326,6 +524,35 @@ impl Mint {
             return Err(Error::ConvertNotPermitted.into());
         }
         Ok(condition)
+    }
+
+    /// Load the conditions of a settlement: each is registered (13021), all
+    /// have one collateral unit (13051) and, when `open`, none has a recorded
+    /// attestation (13042), as in a joint convert.
+    async fn load_settlement_conditions(
+        &self,
+        condition_ids: &[String],
+        open: bool,
+    ) -> Result<Vec<StoredCondition>, CtfSettlementError> {
+        let mut conditions = Vec::with_capacity(condition_ids.len());
+        for condition_id in condition_ids {
+            conditions.push(self.load_condition(condition_id).await?);
+        }
+        let collateral = conditions.first().map(|condition| &condition.collateral);
+        if conditions
+            .iter()
+            .any(|condition| Some(&condition.collateral) != collateral)
+        {
+            return Err(Error::InvalidParentCollectionOrDepth.into());
+        }
+        if open
+            && conditions
+                .iter()
+                .any(|condition| condition.attestation_status != STATUS_PENDING)
+        {
+            return Err(Error::ConvertNotPermitted.into());
+        }
+        Ok(conditions)
     }
 
     async fn load_condition(
@@ -377,23 +604,16 @@ impl Mint {
         Ok(keyset_ceiling.min(advertised_ceiling))
     }
 
-    async fn resolve_settlement_keysets(
-        &self,
-        request: &CtfSettlementRequest,
-        resolver: &CtfCoverageResolver<'_>,
-        active_at: Option<u64>,
-    ) -> Result<HashMap<Id, ResolvedCoverage>, CtfSettlementError> {
-        self.resolve_involved_keysets(involved_keysets(request), resolver, active_at)
-            .await
-    }
-
+    /// Resolve every keyset (rule 8). Also returns the `final_expiry` of each
+    /// conditional keyset, which bounds a joint settlement.
     async fn resolve_involved_keysets(
         &self,
         keysets: BTreeSet<Id>,
-        resolver: &CtfCoverageResolver<'_>,
+        resolver: &SettlementResolver<'_>,
         active_at: Option<u64>,
-    ) -> Result<HashMap<Id, ResolvedCoverage>, CtfSettlementError> {
+    ) -> Result<(HashMap<Id, SettlementCover>, Vec<Option<u64>>), CtfSettlementError> {
         let mut resolved = HashMap::new();
+        let mut conditional_expiries = Vec::new();
         for id in keysets {
             let info = self.get_keyset_info(&id).ok_or(Error::UnknownKeySet)?;
             resolver
@@ -402,14 +622,16 @@ impl Mint {
             if info.input_fee_ppk == 0 {
                 return Err(SettlementError::ZeroFeeKeyset.into());
             }
-            let coverage = match active_at {
-                Some(now) => resolver.resolve_keyset_at(&id, now).await,
-                None => resolver.resolve_keyset_historically(&id).await,
+            let coverage = resolver
+                .resolve(&id, active_at)
+                .await
+                .map_err(coverage_error)?;
+            if coverage.is_conditional() {
+                conditional_expiries.push(info.final_expiry);
             }
-            .map_err(coverage_error)?;
             resolved.insert(id, coverage);
         }
-        Ok(resolved)
+        Ok((resolved, conditional_expiries))
     }
 
     fn validate_manifest_denominations(
@@ -511,32 +733,31 @@ struct FlatSettlement {
     inputs: Proofs,
     outputs: Vec<BlindedMessage>,
     output_ranges: Vec<Range<usize>>,
-    conservation: OutcomeConservation,
+    conservation: SettlementConservation,
 }
 
+/// Sum `in(o)` and `out(o)` across all participants (rule 10).
 fn flatten_settlement(
     request: &CtfSettlementRequest,
-    coverages: &HashMap<Id, ResolvedCoverage>,
-    outcomes: &[String],
+    coverages: &HashMap<Id, SettlementCover>,
+    conservation: SettlementConservation,
 ) -> Result<FlatSettlement, CtfSettlementError> {
     let mut flat = FlatSettlement {
         inputs: Vec::new(),
         outputs: Vec::new(),
         output_ranges: Vec::with_capacity(request.participants.len()),
-        conservation: OutcomeConservation::new(outcomes),
+        conservation,
     };
     for participant in &request.participants {
         for proof in &participant.inputs {
             let coverage = coverage_for(coverages, proof.keyset_id)?;
-            flat.conservation
-                .add_inputs(coverage, std::slice::from_ref(proof))?;
+            flat.conservation.add_input(coverage, proof)?;
             flat.inputs.push(proof.clone());
         }
         let start = flat.outputs.len();
         for output in &participant.outputs {
             let coverage = coverage_for(coverages, output.keyset_id)?;
-            flat.conservation
-                .add_outputs(coverage, std::slice::from_ref(output))?;
+            flat.conservation.add_output(coverage, output)?;
             flat.outputs.push(output.clone());
         }
         flat.output_ranges.push(start..flat.outputs.len());
@@ -545,9 +766,9 @@ fn flatten_settlement(
 }
 
 fn coverage_for(
-    coverages: &HashMap<Id, ResolvedCoverage>,
+    coverages: &HashMap<Id, SettlementCover>,
     keyset_id: Id,
-) -> Result<&ResolvedCoverage, Error> {
+) -> Result<&SettlementCover, Error> {
     coverages.get(&keyset_id).ok_or(Error::UnknownKeySet)
 }
 
@@ -593,6 +814,19 @@ fn effective_expiry_ceiling(
     } else {
         explicit.ok_or(CtfSettlementError::ExpiryOverflow)
     }
+}
+
+/// Additional rule 5 of a joint settlement: the earliest explicit
+/// `final_expiry` among the conditional keysets of the request, and never
+/// later than the relative ceiling `now + max_expiry_seconds`, which also
+/// bounds a request without a conditional keyset.
+fn joint_expiry_ceiling(
+    mut conditional_expiries: Vec<Option<u64>>,
+    now: u64,
+    max_expiry_seconds: u64,
+) -> Result<u64, CtfSettlementError> {
+    conditional_expiries.push(None);
+    effective_expiry_ceiling(&conditional_expiries, now, max_expiry_seconds)
 }
 
 fn validate_authorization_expiries(
