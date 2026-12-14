@@ -3083,6 +3083,17 @@ pub async fn initialize_configuration(
         combined
     };
     keyset_transaction.commit().await?;
+    #[cfg_attr(not(feature = "conditional-tokens"), allow(unused_mut))]
+    let mut components = config_service::KeysetComponents::new();
+    #[cfg(feature = "conditional-tokens")]
+    for info in keysets.iter().filter(|info| info.condition_id.is_some()) {
+        if let Some(stored) = localstore
+            .get_conditional_keyset_components(&info.id)
+            .await?
+        {
+            components.insert(info.id, stored);
+        }
+    }
     let mut used_keysets = HashSet::new();
     if mode == MintInitializationMode::Existing {
         used_keysets.extend(localstore.get_total_issued().await?.into_keys());
@@ -3096,6 +3107,7 @@ pub async fn initialize_configuration(
             database_pubkey,
             config_service::MintKeysetHistory {
                 keysets: &keysets,
+                components: &components,
                 used_keysets: &used_keysets,
             },
             work_dir,

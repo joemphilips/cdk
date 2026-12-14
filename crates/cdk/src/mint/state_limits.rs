@@ -410,6 +410,14 @@ impl Mint {
     /// A keyset that redeemed more than it issued counts as zero, because a
     /// negative value would hide the liability of other keysets. It is
     /// reported as an anomaly: it can be forged proofs or a faulty count.
+    ///
+    /// A nested keyset (NUT-CTF-split-merge) counts as a root keyset of its
+    /// first component, the one in its keyset row: its other components are
+    /// ignored. This is an upper bound. A nested token pays its face times the
+    /// ratio of each component, and no ratio is above 1, so it pays at most
+    /// what a root token of its first component pays on every joint outcome.
+    /// The figure is the largest payout of each condition separately, which is
+    /// not below the payout of any joint outcome of all the conditions.
     pub async fn liabilities(&self) -> Result<Liabilities, Error> {
         let totals: HashMap<Id, KeysetTotals> = self
             .localstore

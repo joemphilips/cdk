@@ -6,6 +6,7 @@ mod joint_convert_tests;
 mod joint_settlement_tests;
 mod liabilities_tests;
 mod merge_settlement_tests;
+mod nested_accounting_tests;
 mod nested_creation_tests;
 mod nested_redeem_tests;
 mod nested_tests;

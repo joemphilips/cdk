@@ -1,6 +1,6 @@
 //! Validation and lifecycle rules for database-backed mintd configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -82,8 +82,19 @@ struct SigningIdentityResolution {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MintKeysetHistory<'a> {
     pub(crate) keysets: &'a [cdk::mint::MintKeySetInfo],
+    pub(crate) components: &'a KeysetComponents,
     pub(crate) used_keysets: &'a HashSet<cdk::nuts::Id>,
 }
+
+/// The stored components of conditional keysets, by keyset ID
+/// (NUT-CTF-split-merge). A keyset without an entry is checked as a root or
+/// regular keyset.
+pub(crate) type KeysetComponents = HashMap<cdk::nuts::Id, Vec<KeysetComponent>>;
+#[cfg(feature = "conditional-tokens")]
+type KeysetComponent = cdk::nuts::nut_ctf::NestedComponent;
+/// Without conditional tokens no keyset has components.
+#[cfg(not(feature = "conditional-tokens"))]
+type KeysetComponent = std::convert::Infallible;
 
 /// Result of a configuration apply operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +277,7 @@ impl ConfigurationService {
     ) -> Result<(), ConfigurationServiceError> {
         let MintKeysetHistory {
             keysets,
+            components,
             used_keysets,
         } = history;
         let resolved = Self::validate_document(document)?;
@@ -283,6 +295,7 @@ impl ConfigurationService {
                 &resolved.settings,
                 &signing,
                 keysets,
+                components,
                 used_keysets,
                 database_pubkey,
             )?;
@@ -575,6 +588,7 @@ fn verify_existing_signer(
     settings: &Settings,
     signing: &SigningIdentityResolution,
     keysets: &[cdk::mint::MintKeySetInfo],
+    components: &KeysetComponents,
     used_keysets: &HashSet<cdk::nuts::Id>,
     database_pubkey: Option<cdk::nuts::PublicKey>,
 ) -> Result<(), ConfigurationServiceError> {
@@ -587,7 +601,7 @@ fn verify_existing_signer(
                 return Err(ConfigurationServiceError::ExistingMintMissingKeysets);
             }
             let seed = local_seed(settings)?;
-            verify_local_keysets(&seed, keysets, used_keysets)?;
+            verify_local_keysets(&seed, keysets, components, used_keysets)?;
         }
     }
     Ok(())
@@ -609,9 +623,11 @@ fn local_seed(settings: &Settings) -> Result<Vec<u8>, ConfigurationServiceError>
     }
 }
 
+#[cfg_attr(not(feature = "conditional-tokens"), allow(unused_variables))]
 fn verify_local_keysets(
     seed: &[u8],
     keysets: &[cdk::mint::MintKeySetInfo],
+    components: &KeysetComponents,
     used_keysets: &HashSet<cdk::nuts::Id>,
 ) -> Result<(), ConfigurationServiceError> {
     let secp = Secp256k1::new();
@@ -635,6 +651,10 @@ fn verify_local_keysets(
         {
             let valid = (|| {
                 use cdk::nuts::nut_ctf::{compute_outcome_collection_id, from_hex, to_hex};
+                // A root keyset has one component, the one in its row.
+                if let Some(components) = components.get(&info.id).filter(|c| c.len() != 1) {
+                    return nested_keyset_matches(info, derived.keys.clone().into(), components);
+                }
                 let condition = info.condition_id.as_ref()?;
                 let collection = info.outcome_collection.as_ref()?;
                 let stored_collection_id = info.outcome_collection_id.as_ref()?;
@@ -681,6 +701,68 @@ fn verify_local_keysets(
         }
     }
     Ok(())
+}
+
+/// Whether the stored data of a nested keyset (NUT-CTF-split-merge) is
+/// consistent and belongs to the keys that the seed derives: two or more
+/// components in strictly ascending condition ID order, the root collection ID
+/// of each recomputed from its condition and collection string, the first in
+/// the legacy columns, the nested collection ID recomputed from all of them and
+/// the keyset ID recomputed over every component.
+#[cfg(feature = "conditional-tokens")]
+fn nested_keyset_matches(
+    info: &cdk::mint::MintKeySetInfo,
+    keys: cdk::nuts::Keys,
+    components: &[cdk::nuts::nut_ctf::NestedComponent],
+) -> Option<()> {
+    use cdk::nuts::nut_ctf::{
+        compute_nested_collection_id, compute_outcome_collection_id, from_hex, to_hex,
+    };
+    let first = components.first()?;
+    if components.len() < 2
+        || info.condition_id.as_ref() != Some(&first.condition_id)
+        || info.outcome_collection.as_ref() != Some(&first.outcome_collection)
+    {
+        return None;
+    }
+    let mut previous: Option<[u8; 32]> = None;
+    let mut root_ids: Vec<[u8; 32]> = Vec::with_capacity(components.len());
+    for component in components {
+        let condition: [u8; 32] = from_hex(&component.condition_id).ok()?.try_into().ok()?;
+        if previous.is_some_and(|previous| previous >= condition) {
+            return None;
+        }
+        previous = Some(condition);
+        let computed =
+            compute_outcome_collection_id(&[0; 32], &condition, &component.outcome_collection)
+                .ok()?;
+        if to_hex(&computed) != component.outcome_collection_id {
+            return None;
+        }
+        // The sum is over the stored IDs, the ones in the keyset ID.
+        root_ids.push(
+            from_hex(&component.outcome_collection_id)
+                .ok()?
+                .try_into()
+                .ok()?,
+        );
+    }
+    let nested_id = to_hex(&compute_nested_collection_id(&root_ids).ok()?);
+    if info.outcome_collection_id.as_ref() != Some(&nested_id) {
+        return None;
+    }
+    let pairs: Vec<(&str, &str)> = components
+        .iter()
+        .map(|c| (c.condition_id.as_str(), c.outcome_collection_id.as_str()))
+        .collect();
+    let id = cdk::nuts::Id::v2_from_data_nested(
+        &keys,
+        &info.unit,
+        info.input_fee_ppk,
+        info.final_expiry,
+        &pairs,
+    );
+    (id == info.id).then_some(())
 }
 
 fn verify_remote_keysets(
@@ -1514,6 +1596,7 @@ url = "postgresql://operator:plaintext-secret@localhost/cdk"
                     None,
                     MintKeysetHistory {
                         keysets: &[],
+                        components: &HashMap::new(),
                         used_keysets: &HashSet::new()
                     },
                     Path::new("."),
@@ -1582,6 +1665,7 @@ url = "postgresql://operator:plaintext-secret@localhost/cdk"
                     None,
                     MintKeysetHistory {
                         keysets: &[],
+                        components: &HashMap::new(),
                         used_keysets: &HashSet::new(),
                     },
                     Path::new("."),
@@ -1673,6 +1757,7 @@ url = "postgresql://operator:plaintext-secret@localhost/cdk"
                 Some(identity.pubkey),
                 MintKeysetHistory {
                     keysets: &historical_keysets_for_document(&first),
+                    components: &HashMap::new(),
                     used_keysets: &HashSet::new(),
                 },
                 Path::new("."),
@@ -1723,6 +1808,7 @@ url = "postgresql://operator:plaintext-secret@localhost/cdk"
                 None,
                 MintKeysetHistory {
                     keysets: &[],
+                    components: &HashMap::new(),
                     used_keysets: &HashSet::new(),
                 },
                 Path::new("."),
@@ -1738,6 +1824,7 @@ url = "postgresql://operator:plaintext-secret@localhost/cdk"
                     None,
                     MintKeysetHistory {
                         keysets: &[],
+                        components: &HashMap::new(),
                         used_keysets: &HashSet::new()
                     },
                     Path::new("."),
@@ -1988,6 +2075,7 @@ url = "file:{}"
                 None,
                 MintKeysetHistory {
                     keysets: &[],
+                    components: &HashMap::new(),
                     used_keysets: &HashSet::new(),
                 },
                 Path::new("."),
@@ -2247,11 +2335,17 @@ engine = "sqlite"
         verify_local_keysets(
             &resolved_seed,
             std::slice::from_ref(&info),
+            &HashMap::new(),
             &HashSet::from([id]),
         )
         .expect("Nutshell BIP32 keys match");
         assert!(matches!(
-            verify_local_keysets(b"WRONG_PRIVATE_KEY", &[info], &HashSet::from([id])),
+            verify_local_keysets(
+                b"WRONG_PRIVATE_KEY",
+                &[info],
+                &HashMap::new(),
+                &HashSet::from([id])
+            ),
             Err(ConfigurationServiceError::HistoricalKeysetMismatch { .. })
         ));
         std::fs::remove_file(secret).expect("remove seed fixture");
@@ -2301,7 +2395,7 @@ engine = "sqlite"
         );
         for expiry in [None, Some(0)] {
             info.final_expiry = expiry;
-            verify_local_keysets(seed, std::slice::from_ref(&info), &used)
+            verify_local_keysets(seed, std::slice::from_ref(&info), &HashMap::new(), &used)
                 .expect("original Nutshell seed matches legacy ID");
             let remote = cdk_signatory::signatory::SignatoryKeysets {
                 pubkey: root_pubkey(seed).expect("public key"),
@@ -2322,14 +2416,14 @@ engine = "sqlite"
                     if keyset_id == id
             ));
             assert!(matches!(
-                verify_local_keysets(&[14; 32], std::slice::from_ref(&info), &used),
+                verify_local_keysets(&[14; 32], std::slice::from_ref(&info), &HashMap::new(), &used),
                 Err(ConfigurationServiceError::HistoricalKeysetMismatch { keyset_id })
                     if keyset_id == id
             ));
         }
         info.final_expiry = Some(1);
         assert!(matches!(
-            verify_local_keysets(seed, &[info], &used),
+            verify_local_keysets(seed, &[info], &HashMap::new(), &used),
             Err(ConfigurationServiceError::HistoricalKeysetMismatch { keyset_id })
                 if keyset_id == id
         ));
@@ -2384,12 +2478,13 @@ engine = "sqlite"
             )));
         }
         let used = infos.iter().map(|info| info.id).collect();
-        verify_local_keysets(&seed, &infos, &used).expect("all original keys match");
+        verify_local_keysets(&seed, &infos, &HashMap::new(), &used)
+            .expect("all original keys match");
         assert!(matches!(
-            verify_local_keysets(&[14; 32], &infos, &used),
+            verify_local_keysets(&[14; 32], &infos, &HashMap::new(), &used),
             Err(ConfigurationServiceError::HistoricalKeysetMismatch { .. })
         ));
-        let error = verify_local_keysets(&seed, &infos[..1], &used)
+        let error = verify_local_keysets(&seed, &infos[..1], &HashMap::new(), &used)
             .expect_err("used keyset metadata is missing");
         assert!(matches!(
             error,
@@ -2402,8 +2497,10 @@ engine = "sqlite"
         assert!(!message.contains("preserve the original signing source"));
         let mut changed = infos.clone();
         changed[1].derivation_path = DerivationPath::default();
-        assert!(matches!(verify_local_keysets(&seed, &changed, &used),
-            Err(ConfigurationServiceError::HistoricalKeysetMismatch { keyset_id }) if keyset_id == infos[1].id));
+        assert!(
+            matches!(verify_local_keysets(&seed, &changed, &HashMap::new(), &used),
+            Err(ConfigurationServiceError::HistoricalKeysetMismatch { keyset_id }) if keyset_id == infos[1].id)
+        );
 
         let verified_remote = cdk_signatory::signatory::SignatoryKeysets {
             pubkey: root_pubkey(&seed).expect("public key"),
@@ -2446,6 +2543,7 @@ engine = "sqlite"
                             &Settings::default(),
                             &signing,
                             history,
+                            &HashMap::new(),
                             &used,
                             Some(pubkey),
                         ),
@@ -2492,7 +2590,7 @@ engine = "sqlite"
                 let mut used = HashSet::with_capacity(capacity);
                 used.extend(insertion_order);
                 assert!(matches!(
-                    verify_local_keysets(&seed, &[], &used),
+                    verify_local_keysets(&seed, &[], &HashMap::new(), &used),
                     Err(ConfigurationServiceError::UsedKeysetMissingInfo { keyset_id })
                         if keyset_id == ids[0]
                 ));
@@ -2526,14 +2624,22 @@ engine = "sqlite"
                 keysets: vec![],
             }),
         };
-        verify_existing_signer(&settings, &signing, &[], &HashSet::new(), Some(pubkey))
-            .expect("resolved remote snapshot proves unchanged identity without history");
+        verify_existing_signer(
+            &settings,
+            &signing,
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(pubkey),
+        )
+        .expect("resolved remote snapshot proves unchanged identity without history");
         let missing_id = cdk::nuts::Id::from_str("009a1f293253e41e").expect("historical ID");
         assert!(matches!(
             verify_existing_signer(
                 &settings,
                 &signing,
                 &[],
+                &HashMap::new(),
                 &HashSet::from([missing_id]),
                 Some(pubkey),
             ),
@@ -2797,6 +2903,7 @@ max_pool_entries = 128
                 Some(other.pubkey),
                 MintKeysetHistory {
                     keysets: &historical_keysets_for_document(&first),
+                    components: &HashMap::new(),
                     used_keysets: &HashSet::new(),
                 },
                 Path::new("."),
@@ -2889,18 +2996,154 @@ max_pool_entries = 128
             outcome_collection_id: Some(collection_id),
         };
         let used = HashSet::from([id]);
-        verify_local_keysets(&seed, std::slice::from_ref(&info), &used).unwrap();
-        assert!(verify_local_keysets(&[43; 32], std::slice::from_ref(&info), &used).is_err());
+        verify_local_keysets(&seed, std::slice::from_ref(&info), &HashMap::new(), &used).unwrap();
+        assert!(verify_local_keysets(
+            &[43; 32],
+            std::slice::from_ref(&info),
+            &HashMap::new(),
+            &used
+        )
+        .is_err());
         let mut changed = info.clone();
         changed.outcome_collection = Some("NO".to_string());
-        assert!(verify_local_keysets(&seed, &[changed], &used).is_err());
+        assert!(verify_local_keysets(&seed, &[changed], &HashMap::new(), &used).is_err());
         let mut changed = info.clone();
         changed.outcome_collection_id = None;
-        assert!(verify_local_keysets(&seed, &[changed], &used).is_err());
+        assert!(verify_local_keysets(&seed, &[changed], &HashMap::new(), &used).is_err());
         let mut changed = info.clone();
         changed.id = derived.id;
-        assert!(verify_local_keysets(&seed, &[changed], &used).is_err());
-        assert!(verify_local_keysets(&seed, &[], &used).is_err());
+        assert!(verify_local_keysets(&seed, &[changed], &HashMap::new(), &used).is_err());
+        assert!(verify_local_keysets(&seed, &[], &HashMap::new(), &used).is_err());
+    }
+    #[cfg(feature = "conditional-tokens")]
+    #[test]
+    fn nested_history_validates_components_against_seed() {
+        use cdk::nuts::nut_ctf::{
+            compute_nested_collection_id, compute_outcome_collection_id, from_hex, to_hex,
+            NestedComponent,
+        };
+        let seed = [42; 32];
+        let path = bitcoin::bip32::DerivationPath::from_str("m/101'/1'/3'").unwrap();
+        let derived = cdk::nuts::MintKeySet::generate_from_xpriv(
+            &Secp256k1::new(),
+            Xpriv::new_master(Network::Bitcoin, &seed).unwrap(),
+            &[1, 2, 4],
+            cdk::nuts::CurrencyUnit::Sat,
+            path.clone(),
+            1,
+            None,
+            cdk::nuts::nut02::KeySetVersion::Version01,
+        );
+        let keys: cdk::nuts::Keys = derived.keys.into();
+        let component = |condition: u8, collection: &str| NestedComponent {
+            condition_id: to_hex(&[condition; 32]),
+            outcome_collection: collection.to_string(),
+            outcome_collection_id: to_hex(
+                &compute_outcome_collection_id(&[0; 32], &[condition; 32], collection).unwrap(),
+            ),
+        };
+        let nested_id = |components: &[NestedComponent]| {
+            let ids: Vec<[u8; 32]> = components
+                .iter()
+                .map(|c| {
+                    from_hex(&c.outcome_collection_id)
+                        .unwrap()
+                        .try_into()
+                        .unwrap()
+                })
+                .collect();
+            to_hex(&compute_nested_collection_id(&ids).unwrap())
+        };
+        // The keyset of the seed's keys over `components`, stored as registration stores it.
+        let nested = |components: Vec<NestedComponent>| {
+            let pairs: Vec<(&str, &str)> = components
+                .iter()
+                .map(|c| (c.condition_id.as_str(), c.outcome_collection_id.as_str()))
+                .collect();
+            let id = cdk::nuts::Id::v2_from_data_nested(
+                &keys,
+                &cdk::nuts::CurrencyUnit::Sat,
+                1,
+                None,
+                &pairs,
+            );
+            let info = cdk::mint::MintKeySetInfo {
+                id,
+                unit: cdk::nuts::CurrencyUnit::Sat,
+                active: true,
+                valid_from: 1,
+                derivation_path: path.clone(),
+                derivation_path_index: None,
+                amounts: vec![1, 2, 4],
+                input_fee_ppk: 1,
+                final_expiry: None,
+                issuer_version: None,
+                condition_id: Some(components[0].condition_id.clone()),
+                outcome_collection: Some(components[0].outcome_collection.clone()),
+                outcome_collection_id: Some(nested_id(&components)),
+            };
+            (info, HashMap::from([(id, components)]))
+        };
+        let rejected =
+            |seed: &[u8], info: &cdk::mint::MintKeySetInfo, stored: &KeysetComponents| {
+                let used = HashSet::from([info.id]);
+                matches!(
+                    verify_local_keysets(seed, std::slice::from_ref(info), stored, &used),
+                    Err(ConfigurationServiceError::HistoricalKeysetMismatch { keyset_id })
+                        if keyset_id == info.id
+                )
+            };
+        let [a, b, c] = [
+            component(11, "YES"),
+            component(22, "HI"),
+            component(33, "NO"),
+        ];
+
+        let (info, stored) = nested(vec![a.clone(), b.clone()]);
+        verify_local_keysets(&seed, std::slice::from_ref(&info), &stored, &HashSet::new())
+            .expect("a consistent nested keyset of the seed");
+        assert!(rejected(&[43; 32], &info, &stored));
+        // A component with another collection string than its root collection ID.
+        let mut changed = stored.clone();
+        changed.get_mut(&info.id).unwrap()[1].outcome_collection = "LO".to_string();
+        assert!(rejected(&seed, &info, &changed));
+        // A keyset row whose legacy columns do not hold the first component.
+        let mut changed = info.clone();
+        changed.outcome_collection = Some("NO".to_string());
+        assert!(rejected(&seed, &changed, &stored));
+        // A nested collection ID that is not the sum of the components.
+        let mut changed = info.clone();
+        changed.outcome_collection_id = Some(nested_id(&[a.clone(), component(22, "LO")]));
+        assert!(rejected(&seed, &changed, &stored));
+        // The keys and ID of a∧b under rows that consistently describe a∧c.
+        let (other, other_stored) = nested(vec![a.clone(), c.clone()]);
+        let mut changed = other.clone();
+        changed.id = info.id;
+        let changed_stored = HashMap::from([(info.id, other_stored[&other.id].clone())]);
+        assert!(rejected(&seed, &changed, &changed_stored));
+        // Components that are not in ascending condition ID order.
+        let (descending, descending_stored) = nested(vec![b.clone(), a.clone()]);
+        assert!(rejected(&seed, &descending, &descending_stored));
+        // One component missing, at depth 2 and at depth 3, or no components.
+        for missing in 0..2 {
+            let mut changed = stored.clone();
+            changed.get_mut(&info.id).unwrap().remove(missing);
+            assert!(rejected(&seed, &info, &changed));
+        }
+        assert!(rejected(&seed, &info, &HashMap::new()));
+        let (deep, deep_stored) = nested(vec![a, b, c]);
+        verify_local_keysets(
+            &seed,
+            std::slice::from_ref(&deep),
+            &deep_stored,
+            &HashSet::new(),
+        )
+        .expect("a consistent nested keyset of depth 3");
+        for missing in 0..3 {
+            let mut changed = deep_stored.clone();
+            changed.get_mut(&deep.id).unwrap().remove(missing);
+            assert!(rejected(&seed, &deep, &changed));
+        }
     }
     #[cfg(feature = "fakewallet")]
     #[test]
