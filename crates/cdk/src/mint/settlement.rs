@@ -471,7 +471,7 @@ impl Mint {
             .await?;
         if let (None, SettlementConditions::Joint(_)) = (expired_cutoff, conditions) {
             let ceiling =
-                joint_expiry_ceiling(conditional_expiries, now, settings.max_expiry_seconds())?;
+                joint_expiry_ceiling(&conditional_expiries, now, settings.max_expiry_seconds())?;
             validate_authorization_expiry_ceiling(&authorizations, ceiling)?;
         }
         let flat = flatten_settlement(request, &coverages, resolver.conservation())?;
@@ -816,17 +816,27 @@ fn effective_expiry_ceiling(
     }
 }
 
-/// Additional rule 5 of a joint settlement: the earliest explicit
-/// `final_expiry` among the conditional keysets of the request, and never
-/// later than the relative ceiling `now + max_expiry_seconds`, which also
-/// bounds a request without a conditional keyset.
+/// Additional rule 5 of a joint settlement, as the value that every expiry
+/// must precede. An expiry precedes the earliest explicit `final_expiry`
+/// among the conditional keysets of the request, with the relative ceiling
+/// `now + max_expiry_seconds` in place of a missing one. It also does not
+/// exceed the relative ceiling, which alone bounds a request without a
+/// conditional keyset.
 fn joint_expiry_ceiling(
-    mut conditional_expiries: Vec<Option<u64>>,
+    conditional_expiries: &[Option<u64>],
     now: u64,
     max_expiry_seconds: u64,
 ) -> Result<u64, CtfSettlementError> {
-    conditional_expiries.push(None);
-    effective_expiry_ceiling(&conditional_expiries, now, max_expiry_seconds)
+    // "Does not exceed the relative ceiling" as a value to precede.
+    let after_relative = now
+        .checked_add(max_expiry_seconds)
+        .and_then(|relative| relative.checked_add(1))
+        .ok_or(CtfSettlementError::ExpiryOverflow)?;
+    if conditional_expiries.is_empty() {
+        return Ok(after_relative);
+    }
+    let ceiling = effective_expiry_ceiling(conditional_expiries, now, max_expiry_seconds)?;
+    Ok(ceiling.min(after_relative))
 }
 
 fn validate_authorization_expiries(
@@ -873,7 +883,10 @@ mod tests {
     use cdk_common::secret::Secret;
     use serde_json::json;
 
-    use super::{effective_expiry_ceiling, validate_authorization_expiries, CtfSettlementError};
+    use super::{
+        effective_expiry_ceiling, joint_expiry_ceiling, validate_authorization_expiries,
+        CtfSettlementError,
+    };
 
     const KEYSET: &str = "00deadbeef123456";
     const REFUND_KEY: &str = "194603ffa36356f4a56b7df9371fc3192472351453ec7398b8da8117e7c3e104";
@@ -896,6 +909,35 @@ mod tests {
             effective_expiry_ceiling(&[None], u64::MAX, 1),
             Err(CtfSettlementError::ExpiryOverflow)
         ));
+    }
+
+    /// An expiry must precede the returned value. With `now = 0` the
+    /// relative ceiling is 200: an expiry may equal it, but must precede it
+    /// where it stands in place of a missing `final_expiry`.
+    #[test]
+    fn joint_expiry_ceiling_keeps_both_bounds_of_rule_5() {
+        let cases = [
+            (vec![], 201),
+            (vec![Some(250)], 201),
+            (vec![Some(250), Some(150)], 150),
+            (vec![Some(200)], 200),
+            (vec![None], 200),
+            (vec![Some(250), None], 200),
+            (vec![Some(150), None], 150),
+        ];
+        for (expiries, expected) in cases {
+            assert_eq!(
+                joint_expiry_ceiling(&expiries, 0, 200).unwrap(),
+                expected,
+                "{expiries:?}"
+            );
+        }
+        for now in [u64::MAX, u64::MAX - 1] {
+            assert!(matches!(
+                joint_expiry_ceiling(&[], now, 1),
+                Err(CtfSettlementError::ExpiryOverflow)
+            ));
+        }
     }
 
     #[test]

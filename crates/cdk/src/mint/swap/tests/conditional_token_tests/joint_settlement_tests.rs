@@ -162,6 +162,25 @@ async fn assert_nothing_moved(mint: &Mint, request: &CtfJointSettlementRequest, 
     assert_eq!(replay.unwrap(), None);
 }
 
+/// What the keyset resolver of a joint settlement over `joint` says of each
+/// named keyset alone: whether it is conditional, or its rejection. No
+/// conservation rule is involved.
+async fn resolved(mint: &Mint, joint: &Joint, names: &[&str]) -> Vec<Result<bool, ErrorCode>> {
+    let mut conditions = Vec::new();
+    for condition_id in &joint.condition_ids {
+        let condition = mint.localstore().get_condition(condition_id).await;
+        conditions.push(condition.unwrap().expect("a registered condition"));
+    }
+    let resolver = JointCoverageResolver::new(mint, &conditions).unwrap();
+    let mut results = Vec::new();
+    for name in names {
+        let cover = resolver.resolve_keyset(None, &joint.keysets[*name], Some(unix_time()));
+        let cover = cover.await;
+        results.push(cover.map(|(_, conditional)| conditional).map_err(code));
+    }
+    results
+}
+
 fn mint_code(error: CtfSettlementError) -> ErrorCode {
     match error {
         CtfSettlementError::Mint(error) => code(error),
@@ -330,6 +349,11 @@ async fn keysets_of_unlisted_conditions_and_without_fee_are_rejected() {
         let error = reject(&mint, &with(name).0).await;
         assert_eq!(mint_code(error), ErrorCode::ConvertPayoffFeeViolation);
     }
+    // The resolver alone rejects both, so conservation is not the cause.
+    let fee = || Err(ErrorCode::ConvertPayoffFeeViolation);
+    let names = ["PARTY_B", "YES", "PARTY_B∧YES"];
+    let results = resolved(&mint, &joint, &names).await;
+    assert_eq!(results, [Ok(true), fee(), fee()]);
     let info = mint.get_keyset_info(&party_b).unwrap();
     rewrite_test_keyset(&mint, party_b, true, 0, info.final_expiry);
     let error = reject(&mint, &with("PARTY_B").0).await;
@@ -366,21 +390,10 @@ async fn a_keyset_with_a_forged_stored_identity_is_rejected() {
     assert_eq!(mint_code(error), ErrorCode::ConvertPayoffFeeViolation);
 
     // Every other keyset of the request resolves.
-    let mut conditions = Vec::new();
-    for condition_id in &joint.condition_ids {
-        let condition = mint.localstore().get_condition(condition_id).await;
-        conditions.push(condition.unwrap().expect("a registered condition"));
-    }
-    let resolver = JointCoverageResolver::new(&mint, &conditions).unwrap();
-    for name in ["*", "PARTY_A∧HI", "PARTY_B", "forged"] {
-        let resolved = resolver.resolve_keyset(None, &joint.keysets[name], Some(unix_time()));
-        let result = resolved.await.map(|(_, conditional)| conditional);
-        if name == "forged" {
-            assert!(matches!(result, Err(Error::ConvertPayoffFeeViolation)));
-        } else {
-            assert_eq!(result.unwrap(), name != "*");
-        }
-    }
+    let names = ["*", "PARTY_A∧HI", "PARTY_B", "forged"];
+    let results = resolved(&mint, &joint, &names).await;
+    let forged = Err(ErrorCode::ConvertPayoffFeeViolation);
+    assert_eq!(results, [Ok(false), Ok(true), Ok(true), forged]);
 }
 
 #[tokio::test]
