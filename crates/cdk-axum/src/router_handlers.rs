@@ -1381,8 +1381,10 @@ async fn process_multi_party_ctf_convert(
         .as_ref()
         .and_then(|settings| settings.multi_party())
         .ok_or_else(multi_party_unavailable_response)?;
-    // A body with `condition_ids` is a joint settlement. Only its own strict
-    // decoder reads it, never the decoder of a settlement on one condition.
+    // A body with `condition_ids` is a joint settlement and goes to its own
+    // strict decoder. A body that this form cannot read, such as one with a
+    // repeated member, goes to the strict decoder of a settlement on one
+    // condition, which rejects the member `condition_ids`.
     let joint = match serde_json::from_slice::<CtfConvertForm>(payload) {
         Ok(form) if form.condition_ids && form.condition_id => {
             return Err(conditions_named_twice_response());
