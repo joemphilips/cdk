@@ -500,6 +500,7 @@ async fn test_registration_refuses_a_result_that_cannot_be_submitted() {
             announcements,
             collateral: Some("sat".to_string()),
             outcome_collections: Some(vec!["HI".to_string(), "LO".to_string()]),
+            parent_collection_id: None,
             fee: None,
             outputs: None,
             condition_type: "numeric".to_string(),

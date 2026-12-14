@@ -1400,6 +1400,13 @@ fn configure_basic_info(
             .with_ctf_settlement_settings(settlement)
             .map_err(anyhow::Error::msg)?;
     }
+    // Depth 1 is the default: leave mint info exactly as without the setting.
+    #[cfg(feature = "conditional-tokens")]
+    if let Some(max_depth) = settings.mint_info.ctf_max_depth.filter(|depth| *depth != 1) {
+        builder = builder
+            .with_ctf_max_depth(max_depth)
+            .map_err(anyhow::Error::msg)?;
+    }
 
     builder = builder.with_keyset_v2(settings.info.use_keyset_v2);
 
@@ -1419,6 +1426,9 @@ fn validate_ctf_config(settings: &config::Settings) -> Result<()> {
                 bail!("Duplicate CTF registration fee unit");
             }
         }
+    }
+    if settings.mint_info.ctf_max_depth == Some(0) {
+        bail!("mint_info.ctf_max_depth must be at least 1");
     }
     Ok(())
 }

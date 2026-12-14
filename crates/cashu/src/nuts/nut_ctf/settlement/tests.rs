@@ -1061,6 +1061,44 @@ fn nut06_default_retains_legacy_single_party_only() {
 }
 
 #[test]
+fn nut06_max_depth_is_served_only_above_one() {
+    let default = NutCtfSplitMergeSettings::default();
+    assert_eq!(default.max_depth(), 1);
+    let explicit_one = default.clone().with_max_depth(1).expect("depth one");
+    assert_eq!(
+        serde_json::to_value(&explicit_one).expect("serialize settings"),
+        json!({"supported": true})
+    );
+
+    let nested = default.with_max_depth(2).expect("depth two");
+    let value = serde_json::to_value(&nested).expect("serialize settings");
+    assert_eq!(value, json!({"supported": true, "max_depth": 2}));
+    let decoded: NutCtfSplitMergeSettings =
+        serde_json::from_value(value).expect("deserialize settings");
+    assert_eq!(decoded, nested);
+    assert_eq!(decoded.max_depth(), 2);
+
+    let missing: NutCtfSplitMergeSettings =
+        serde_json::from_value(json!({"supported": true})).expect("missing max_depth");
+    assert_eq!(missing.max_depth(), 1);
+    let one: NutCtfSplitMergeSettings =
+        serde_json::from_value(json!({"supported": true, "max_depth": 1})).expect("depth one");
+    assert_eq!(one, NutCtfSplitMergeSettings::default());
+}
+
+#[test]
+fn nut06_max_depth_rejects_zero() {
+    assert!(NutCtfSplitMergeSettings::default()
+        .with_max_depth(0)
+        .is_err());
+    assert!(serde_json::from_value::<NutCtfSplitMergeSettings>(json!({
+        "supported": true,
+        "max_depth": 0
+    }))
+    .is_err());
+}
+
+#[test]
 fn nut06_multi_party_is_complete_and_round_trips() {
     let multi_party = NutCtfSettlementSettings::new(64, 4096, 8192, 1_048_576, 3600, 256)
         .expect("valid multi-party settings");

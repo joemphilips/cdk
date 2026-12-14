@@ -55,6 +55,12 @@ impl Mint {
         &self,
         request: RegisterConditionRequest,
     ) -> Result<RegisterConditionResponse, Error> {
+        // Nested keyset creation (a non-zero parent_collection_id) is not
+        // supported yet. Reject it before any state is read or fee is taken.
+        if request.nested_parent_collection_id()?.is_some() {
+            return Err(Error::InvalidParentCollectionOrDepth);
+        }
+
         // 0. Input size validation
         if request.announcements.is_empty() || request.announcements.len() > MAX_ANNOUNCEMENTS {
             return Err(Error::Custom(format!(
@@ -1018,6 +1024,7 @@ mod tests {
             announcements: vec![announcement],
             collateral: Some("sat".to_string()),
             outcome_collections: Some(vec!["Yes".to_string(), "No".to_string()]),
+            parent_collection_id: None,
             fee: None,
             outputs: None,
             condition_type: "enum".to_string(),
@@ -1063,6 +1070,41 @@ mod tests {
         let result = mint.register_condition(request).await;
         assert!(matches!(result, Err(Error::Custom(message))
             if message == "Tags JSON exceeds maximum length of 16384"));
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn registration_rejects_non_zero_parent_collection_id_with_13051() {
+        // A fee is required, so a request that got past the check would fail
+        // with a fee error instead.
+        let mint = mint_with_registration_fee(1, 1).await;
+        for parent in ["ab".repeat(32), "not hex".to_string()] {
+            let mut request = metadata_boundary_request("nested".to_string());
+            request.parent_collection_id = Some(parent);
+            let error = mint
+                .register_condition(request)
+                .await
+                .expect_err("nested registration is not supported");
+            assert!(matches!(error, Error::InvalidParentCollectionOrDepth));
+            assert_eq!(
+                cdk_common::error::ErrorResponse::from(error).code.to_code(),
+                13051
+            );
+        }
+        assert!(mint
+            .get_conditions(None, None, &[])
+            .await
+            .expect("conditions")
+            .conditions
+            .is_empty());
+
+        // An all-zero parent is a normal registration.
+        let mint = mint_with_registration_fee(0, 0).await;
+        let mut request = metadata_boundary_request("root".to_string());
+        request.parent_collection_id = Some("00".repeat(32));
+        mint.register_condition(request)
+            .await
+            .expect("zero parent registers a root condition");
     }
 
     #[tokio::test]

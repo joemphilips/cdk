@@ -1303,6 +1303,10 @@ pub struct MintInfo {
     /// NUT-CTF multi-party settlement limits advertised through NUT-06.
     #[cfg(feature = "conditional-tokens")]
     pub ctf_settlement: Option<CtfSettlementConfig>,
+    /// NUT-CTF-split-merge largest nested collection depth. Omitted means 1
+    /// (no nested collections).
+    #[cfg(feature = "conditional-tokens")]
+    pub ctf_max_depth: Option<u8>,
 }
 
 #[cfg(feature = "conditional-tokens")]
@@ -2002,6 +2006,16 @@ max_pool_entries = 128
             .expect("settlement config");
         assert_eq!(settlement.max_participants, 32);
         assert_eq!(settlement.max_pool_entries, 128);
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[test]
+    fn ctf_max_depth_config_deserializes() {
+        let settings = Settings::try_from_toml("[mint_info]\nctf_max_depth = 2\n")
+            .expect("max depth config should deserialize");
+        assert_eq!(settings.mint_info.ctf_max_depth, Some(2));
+        let settings = Settings::try_from_toml("").expect("empty config should deserialize");
+        assert_eq!(settings.mint_info.ctf_max_depth, None);
     }
 
     /// Output conflict detail is always on. A document that still holds the
