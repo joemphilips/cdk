@@ -674,6 +674,17 @@ pub fn tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
     Sha256Hash::from_engine(engine).to_byte_array()
 }
 
+/// Compute the `joint_id` of the listed conditions of a joint settlement
+/// (NUT-CTF-settle), each condition ID as 32 raw bytes in list order:
+///
+/// ```text
+/// joint_id = tagged_hash("Cashu_joint_conditions",
+///   condition_ids[0] || condition_ids[1] || ...)
+/// ```
+pub fn compute_joint_id(condition_ids: &[[u8; 32]]) -> [u8; 32] {
+    tagged_hash("Cashu_joint_conditions", &condition_ids.concat())
+}
+
 /// Compute condition_id from oracle parameters.
 ///
 /// ```text

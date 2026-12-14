@@ -3,6 +3,7 @@
 mod cutoff_rejection_tests;
 mod fixed_anchor_tests;
 mod joint_convert_tests;
+mod joint_settlement_tests;
 mod liabilities_tests;
 mod merge_settlement_tests;
 mod nested_creation_tests;

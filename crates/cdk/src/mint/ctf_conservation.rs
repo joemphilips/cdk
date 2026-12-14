@@ -260,6 +260,13 @@ impl<'a> CtfCoverageResolver<'a> {
 #[derive(Clone)]
 pub(super) struct ResolvedCoverage(AssetCoverage);
 
+impl ResolvedCoverage {
+    /// Whether the keyset is a conditional keyset, not collateral.
+    pub(super) fn is_conditional(&self) -> bool {
+        self.0.kind != AssetKind::Collateral
+    }
+}
+
 /// Checked aggregate input/output value for every possible outcome.
 pub(super) struct OutcomeConservation {
     balances: HashMap<String, OutcomeBalance>,
@@ -305,11 +312,7 @@ impl OutcomeConservation {
 
     /// Multi-party settlement must leave positive aggregate value in every outcome.
     pub(super) fn validate_multi_party(&self, fee: u64) -> Result<(), Error> {
-        self.validate(fee)?;
-        if self.balances.values().any(|balance| balance.outputs == 0) {
-            return Err(Error::ConvertPayoffFeeViolation);
-        }
-        Ok(())
+        validate_multi_party_balances(self.balances.values(), fee)
     }
 
     fn add(
@@ -352,6 +355,19 @@ fn validate_balances<'b>(
 ) -> Result<(), Error> {
     if fee == 0 || !balances.all(|balance| balance.inputs.checked_sub(fee) == Some(balance.outputs))
     {
+        return Err(Error::ConvertPayoffFeeViolation);
+    }
+    Ok(())
+}
+
+/// The conservation rule of a multi-party settlement (NUT-CTF-settle rule
+/// 10), which also requires a positive output on every outcome.
+fn validate_multi_party_balances<'b>(
+    mut balances: impl Iterator<Item = &'b OutcomeBalance> + Clone,
+    fee: u64,
+) -> Result<(), Error> {
+    validate_balances(balances.clone(), fee)?;
+    if balances.any(|balance| balance.outputs == 0) {
         return Err(Error::ConvertPayoffFeeViolation);
     }
     Ok(())
@@ -453,7 +469,8 @@ impl<'a> JointCoverageResolver<'a> {
             if !seen.insert(*keyset) {
                 continue;
             }
-            let coverage = self.resolve_keyset(key, keyset).await?;
+            let now = cdk_common::util::unix_time();
+            let (coverage, _) = self.resolve_keyset(Some(key), keyset, Some(now)).await?;
             if resolved.get_or_insert_with(|| coverage.clone()) != &coverage {
                 return Err(Error::ConvertPayoffFeeViolation);
             }
@@ -461,12 +478,30 @@ impl<'a> JointCoverageResolver<'a> {
         resolved.ok_or(Error::UnknownKeySet)
     }
 
-    /// The key `"*"` takes a regular keyset of the collateral unit. Any other
-    /// key takes a conditional keyset whose stored `outcome_collection_id` is
-    /// the key and whose components all belong to listed conditions.
-    async fn resolve_keyset(&self, key: &str, keyset: &Id) -> Result<JointCoverage, Error> {
+    /// The collateral unit of the listed conditions, which is one unit.
+    pub(super) fn check_collateral_unit(&self, unit: &CurrencyUnit) -> Result<(), Error> {
         let first = self.conditions.first().ok_or(Error::Internal)?;
-        first.keyset_info(keyset, Some(cdk_common::util::unix_time()))?;
+        first.check_collateral_unit(unit)
+    }
+
+    /// The cover of `keyset`, and whether it is a conditional keyset.
+    ///
+    /// `key` is the map key of a joint convert entry: `"*"` takes a regular
+    /// keyset of the collateral unit, any other key a conditional keyset whose
+    /// stored `outcome_collection_id` is the key. A joint settlement has no
+    /// map key and takes either. A conditional keyset must have the identity
+    /// that its stored components give it, and its components must all belong
+    /// to listed conditions. With `active_at`, the keyset must be active and
+    /// not expired at that time; without it, a known historical keyset passes,
+    /// as in the cutoff rejection of a settlement.
+    pub(super) async fn resolve_keyset(
+        &self,
+        key: Option<&str>,
+        keyset: &Id,
+        active_at: Option<u64>,
+    ) -> Result<(JointCoverage, bool), Error> {
+        let first = self.conditions.first().ok_or(Error::Internal)?;
+        first.keyset_info(keyset, active_at)?;
         let Some(components) = self
             .mint
             .localstore
@@ -476,11 +511,11 @@ impl<'a> JointCoverageResolver<'a> {
             // A regular keyset has no collection ID, so any other key differs
             // from it (13041).
             return match key {
-                "*" => self.cover(&[]),
-                _ => Err(Error::ConvertPayoffFeeViolation),
+                Some("*") | None => Ok((self.cover(&[])?, false)),
+                Some(_) => Err(Error::ConvertPayoffFeeViolation),
             };
         };
-        if key == "*" {
+        if key == Some("*") {
             return Err(Error::OutputsMustUseRegularKeyset);
         }
         // A nested row stores the nested collection ID beside its first component.
@@ -495,7 +530,7 @@ impl<'a> JointCoverageResolver<'a> {
                     .2
             }
         };
-        if stored_id != key || components.is_empty() {
+        if key.is_some_and(|key| key != stored_id) || components.is_empty() {
             return Err(Error::ConvertPayoffFeeViolation);
         }
         let component_ids = components
@@ -513,7 +548,7 @@ impl<'a> JointCoverageResolver<'a> {
         {
             return Err(Error::ConvertPayoffFeeViolation);
         }
-        self.cover(&components)
+        Ok((self.cover(&components)?, true))
     }
 
     /// Cover of a keyset with these stored components: the atoms of its
@@ -584,6 +619,12 @@ impl JointConservation {
 
     pub(super) fn validate(&self, fee: u64) -> Result<(), Error> {
         validate_balances(self.balances.iter(), fee)
+    }
+
+    /// Multi-party settlement must leave positive aggregate value in every
+    /// joint outcome.
+    pub(super) fn validate_multi_party(&self, fee: u64) -> Result<(), Error> {
+        validate_multi_party_balances(self.balances.iter(), fee)
     }
 
     fn add(

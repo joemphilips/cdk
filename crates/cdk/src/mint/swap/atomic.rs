@@ -11,6 +11,8 @@ use cdk_common::database::mint::Acquired;
 #[cfg(feature = "conditional-tokens")]
 use cdk_common::database::mint::{CtfSettlementReplay, OutputConflictRecord};
 use cdk_common::database::DynMintTransaction;
+#[cfg(feature = "conditional-tokens")]
+use cdk_common::mint::StoredCondition;
 use cdk_common::mint::{Operation, OperationKind, ProofsWithState};
 use cdk_common::nuts::{BlindSignature, BlindedMessage};
 #[cfg(feature = "conditional-tokens")]
@@ -391,6 +393,7 @@ pub(in crate::mint) async fn execute_atomic_ctf_settlement(
 
     let PreparedCtfSettlement {
         condition_id,
+        further_condition_ids,
         participant_output_ranges,
         inputs,
         outputs,
@@ -413,9 +416,11 @@ pub(in crate::mint) async fn execute_atomic_ctf_settlement(
     #[cfg(test)]
     mint.atomic_ctf_test_pause.pause_if_armed().await;
 
+    let mut condition_ids = vec![condition_id];
+    condition_ids.extend(further_condition_ids);
     finish_atomic_ctf_settlement(
         mint,
-        &condition_id,
+        &condition_ids,
         AtomicSettlementRecord {
             request_digest,
             cutoff,
@@ -429,14 +434,14 @@ pub(in crate::mint) async fn execute_atomic_ctf_settlement(
     .await
 }
 
-/// Persist or replay a cutoff rejection under the same condition lock as commits.
+/// Persist or replay a cutoff rejection under the same condition locks as commits.
 ///
 /// Returns `None` when the mint holds its maximum of rejection records and
 /// wrote none. The request can then still commit, so it has no outcome.
 #[cfg(feature = "conditional-tokens")]
 pub(in crate::mint) async fn reject_atomic_ctf_settlement(
     mint: &Mint,
-    condition_id: &str,
+    condition_ids: &[String],
     request_digest: CanonicalHash,
     cutoff: u64,
     now: u64,
@@ -452,7 +457,7 @@ pub(in crate::mint) async fn reject_atomic_ctf_settlement(
     let mut tx = mint.localstore().begin_transaction().await?;
     let outcome = persist_ctf_settlement_rejection_transaction(
         &mut tx,
-        condition_id,
+        condition_ids,
         request_digest,
         cutoff,
         now,
@@ -491,7 +496,7 @@ struct AtomicSettlementRecord {
 #[cfg(feature = "conditional-tokens")]
 async fn finish_atomic_ctf_settlement(
     mint: &Mint,
-    condition_id: &str,
+    condition_ids: &[String],
     record: AtomicSettlementRecord,
     input_proofs: &Proofs,
     blinded_messages: &[BlindedMessage],
@@ -503,7 +508,7 @@ async fn finish_atomic_ctf_settlement(
         let mut tx = mint.localstore().begin_transaction().await?;
         let outcome = persist_atomic_ctf_settlement_transaction(
             &mut tx,
-            condition_id,
+            condition_ids,
             AtomicCtfCommit {
                 input_proofs,
                 blinded_messages,
@@ -641,7 +646,7 @@ enum AtomicSettlementOutcome {
 #[cfg(feature = "conditional-tokens")]
 async fn persist_atomic_ctf_settlement_transaction(
     tx: &mut DynMintTransaction,
-    condition_id: &str,
+    condition_ids: &[String],
     commit: AtomicCtfCommit<'_>,
     record: AtomicSettlementRecord,
     response: &CtfSettlementResponse,
@@ -651,14 +656,14 @@ async fn persist_atomic_ctf_settlement_transaction(
         return replay_atomic_outcome(replay, commit.blinded_secrets);
     }
 
-    let condition = tx
-        .get_condition_for_update(condition_id)
-        .await?
-        .ok_or(Error::ConditionNotFound)?;
+    let conditions = lock_settlement_conditions(tx, condition_ids).await?;
     if let Some(replay) = tx.get_ctf_settlement_replay(request_digest).await? {
         return replay_atomic_outcome(replay, commit.blinded_secrets);
     }
-    if condition.attestation_status != STATUS_PENDING {
+    if conditions
+        .iter()
+        .any(|condition| condition.attestation_status != STATUS_PENDING)
+    {
         return Err(Error::ConvertNotPermitted);
     }
     // A refusal record of this request can be deleted from the end of its
@@ -703,7 +708,7 @@ async fn persist_atomic_ctf_settlement_transaction(
 #[cfg(feature = "conditional-tokens")]
 async fn persist_ctf_settlement_rejection_transaction(
     tx: &mut DynMintTransaction,
-    condition_id: &str,
+    condition_ids: &[String],
     request_digest: CanonicalHash,
     cutoff: u64,
     now: u64,
@@ -720,9 +725,7 @@ async fn persist_ctf_settlement_rejection_transaction(
         return Ok(None);
     }
 
-    tx.get_condition_for_update(condition_id)
-        .await?
-        .ok_or(Error::ConditionNotFound)?;
+    lock_settlement_conditions(tx, condition_ids).await?;
     if let Some(replay) = tx.get_ctf_settlement_replay(request_digest).await? {
         return Ok(Some(replay));
     }
@@ -831,6 +834,27 @@ fn replay_atomic_outcome(
             AtomicSettlementOutcome::Refused(record.conflicts(blinded_secrets)?),
         ),
     }
+}
+
+/// Take the row lock of every condition of a settlement, the lock of the
+/// attestation write, in the given order, which must be ascending. A commit
+/// and a cutoff rejection of one request take the same locks in the same
+/// order, so the one that takes the first lock excludes the other until it
+/// ends, and two settlements cannot deadlock.
+#[cfg(feature = "conditional-tokens")]
+async fn lock_settlement_conditions(
+    tx: &mut DynMintTransaction,
+    condition_ids: &[String],
+) -> Result<Vec<Acquired<StoredCondition>>, Error> {
+    if condition_ids.is_empty() || !condition_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(Error::Internal);
+    }
+    let mut conditions = Vec::with_capacity(condition_ids.len());
+    for condition_id in condition_ids {
+        let condition = tx.get_condition_for_update(condition_id).await?;
+        conditions.push(condition.ok_or(Error::ConditionNotFound)?);
+    }
+    Ok(conditions)
 }
 
 #[cfg(feature = "conditional-tokens")]
