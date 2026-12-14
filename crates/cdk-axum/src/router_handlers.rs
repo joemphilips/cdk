@@ -1318,17 +1318,11 @@ where
     <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer).map(|_| true)
 }
 
+/// The rejection of a body that names its conditions twice, with both
+/// `condition_id` and `condition_ids` (13041).
 #[cfg(feature = "conditional-tokens")]
-impl CtfConvertForm {
-    /// The rejection of a body that has `condition_ids` where no joint form
-    /// is served: 13041 with both members, otherwise 13051.
-    fn joint_rejection(&self) -> Response {
-        into_response(if self.condition_id {
-            cdk::Error::ConvertPayoffFeeViolation
-        } else {
-            cdk::Error::InvalidParentCollectionOrDepth
-        })
-    }
+fn conditions_named_twice_response() -> Response {
+    into_response(cdk::Error::ConvertPayoffFeeViolation)
 }
 
 #[cfg(feature = "conditional-tokens")]
@@ -1339,9 +1333,8 @@ async fn process_single_party_ctf_convert(
     let Json(form) =
         Json::<CtfConvertForm>::from_bytes(payload).map_err(|error| error.into_response())?;
     if form.condition_ids {
-        // A body must not name its conditions twice (13041).
         if form.condition_id {
-            return Err(form.joint_rejection());
+            return Err(conditions_named_twice_response());
         }
         return process_ctf_joint_convert(state, payload).await;
     }
@@ -1388,19 +1381,33 @@ async fn process_multi_party_ctf_convert(
         .as_ref()
         .and_then(|settings| settings.multi_party())
         .ok_or_else(multi_party_unavailable_response)?;
-    // A settlement over several conditions is not served. Reject it here
-    // rather than rely on the strict decoder of a settlement on one condition.
-    if let Ok(form) = serde_json::from_slice::<CtfConvertForm>(payload) {
-        if form.condition_ids {
-            return Err(form.joint_rejection());
+    // A body with `condition_ids` is a joint settlement. Only its own strict
+    // decoder reads it, never the decoder of a settlement on one condition.
+    let joint = match serde_json::from_slice::<CtfConvertForm>(payload) {
+        Ok(form) if form.condition_ids && form.condition_id => {
+            return Err(conditions_named_twice_response());
         }
-    }
+        Ok(form) => form.condition_ids,
+        Err(_) => false,
+    };
     let limits = settings.structural_limits().map_err(|error| {
         tracing::error!("Invalid advertised multi-party CTF settings: {error}");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })?;
     let admission =
         CtfConvertAdmission::preflight(payload, limits).map_err(ctf_settlement_error_response)?;
+    if joint {
+        // A mint with the default max_depth answers 13051 in the mint.
+        let request = admission
+            .decode_joint_multi_party()
+            .map_err(ctf_settlement_error_response)?;
+        let response = state
+            .mint
+            .process_ctf_joint_settlement(&request, settings, unix_time())
+            .await
+            .map_err(ctf_settlement_execution_error_response)?;
+        return Ok(Json(response).into_response());
+    }
     let request = admission
         .decode_multi_party()
         .map_err(ctf_settlement_error_response)?;
@@ -1470,6 +1477,8 @@ fn ctf_settlement_error_response(error: cdk::nuts::nut_ctf::settlement::Error) -
         SettlementError::SettlementAfterExpiry => ErrorCode::SettlementAfterExpiry,
         SettlementError::RefundBeforeExpiry => ErrorCode::RefundBeforeExpiry,
         SettlementError::RefundWitnessMissingOrInvalid => ErrorCode::RefundWitnessMissingOrInvalid,
+        SettlementError::InvalidConditionIds => ErrorCode::ConvertPayoffFeeViolation,
+        SettlementError::TooManyConditions => ErrorCode::InvalidParentCollectionOrDepth,
         _ => ErrorCode::PayToUnlockInvalidCondition,
     };
     let detail = match &error {
@@ -2525,11 +2534,9 @@ mod joint_convert_http_tests {
     use cdk::nuts::CurrencyUnit;
     use tower::ServiceExt;
 
-    /// A body with `condition_ids` is a joint convert when it has no
-    /// `participants`. With `condition_id` as well, or as a settlement, it is
-    /// rejected and never reaches a convert or settlement on one condition.
-    #[tokio::test]
-    async fn condition_ids_select_the_joint_convert() {
+    /// A router of a mint that serves multi-party settlement, with this
+    /// `max_depth` or the default.
+    async fn ctf_router(max_depth: Option<u8>) -> axum::Router {
         let db = Arc::new(
             cdk_sqlite::mint::memory::empty()
                 .await
@@ -2545,9 +2552,10 @@ mod joint_convert_http_tests {
                 },
             )
             .expect("unit");
+        if let Some(max_depth) = max_depth {
+            builder = builder.with_ctf_max_depth(max_depth).expect("max depth");
+        }
         let mint = builder
-            .with_ctf_max_depth(2)
-            .expect("max depth")
             .with_ctf_settlement_settings(
                 NutCtfSettlementSettings::new(32, 512, 512, 1_048_576, 86_400, 128)
                     .expect("settlement settings"),
@@ -2556,9 +2564,41 @@ mod joint_convert_http_tests {
             .build_with_seed(db, &[9; 64])
             .await
             .expect("mint");
-        let router = crate::create_mint_router(Arc::new(mint), Vec::new())
+        crate::create_mint_router(Arc::new(mint), Vec::new())
             .await
-            .expect("router");
+            .expect("router")
+    }
+
+    /// Two bare records that pass every structural rule of a settlement.
+    fn bare_records() -> serde_json::Value {
+        let (keyset, points) = (
+            "00deadbeef123456",
+            [
+                "02194603ffa36356f4a56b7df9371fc3192472351453ec7398b8da8117e7c3e104",
+                "02c97ee3d1db41cf0a3ddb601724be8711a032950811bf326f8219c50c4808d3cd",
+                "03a40f20667ed53513075dc51e715ff2046cad64eb68960632269ba7f0210e38bc",
+                "03fd4ce5a16b65576145949e6f99f445f8249fee17c606b688b504a849cdc452de",
+            ],
+        );
+        let record = |secret: &str, input: &str, output: &str| {
+            serde_json::json!({
+                "inputs": [{"amount": 1, "id": keyset, "secret": secret, "C": input}],
+                "outputs": [{"amount": 1, "id": keyset, "B_": output}]
+            })
+        };
+        serde_json::json!([
+            record("joint-a", points[0], points[2]),
+            record("joint-b", points[1], points[3])
+        ])
+    }
+
+    /// A body with `condition_ids` is a joint convert when it has no
+    /// `participants`, and a joint settlement when it has them. With
+    /// `condition_id` as well it is rejected and never reaches a convert or
+    /// settlement on one condition.
+    #[tokio::test]
+    async fn condition_ids_select_the_joint_convert() {
+        let router = ctf_router(Some(2)).await;
 
         // Unregistered conditions: a request that reaches the lookup gets 13021.
         let (low, high) = ("0a".repeat(32), "f0".repeat(32));
@@ -2567,6 +2607,7 @@ mod joint_convert_http_tests {
             {"inputs": [], "outputs": []},
             {"inputs": [], "outputs": []}
         ]);
+        let records = bare_records();
         let cases = [
             (
                 serde_json::json!({"condition_ids": [low, high], "inputs": entries, "outputs": entries}),
@@ -2585,7 +2626,11 @@ mod joint_convert_http_tests {
                 13021,
             ),
             (
-                serde_json::json!({"condition_ids": [low, high], "participants": participants}),
+                serde_json::json!({"condition_ids": [low, high], "participants": records}),
+                13021,
+            ),
+            (
+                serde_json::json!({"condition_ids": [low, "a0".repeat(32), high], "participants": records}),
                 13051,
             ),
             (
@@ -2594,22 +2639,50 @@ mod joint_convert_http_tests {
             ),
         ];
         for (body, expected) in cases {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::post("/v1/ctf/convert")
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.to_string()))
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
-            let bytes = to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .expect("body");
-            let error: serde_json::Value = serde_json::from_slice(&bytes).expect("error body");
-            assert_eq!(error["code"], expected, "{body}");
+            assert_eq!(error_code(&router, &body).await, expected, "{body}");
         }
+    }
+
+    /// A mint with the default `max_depth` rejects every joint settlement
+    /// with 13051, and a malformed list of conditions with 13041.
+    #[tokio::test]
+    async fn default_max_depth_rejects_every_joint_settlement() {
+        let router = ctf_router(None).await;
+        let (low, high) = ("0a".repeat(32), "f0".repeat(32));
+        let records = bare_records();
+        let cases = [
+            (serde_json::json!([low, high]), 13051),
+            (serde_json::json!([low]), 13041),
+            (serde_json::json!([]), 13041),
+            (serde_json::json!([high, low]), 13041),
+            (serde_json::json!([low, low]), 13041),
+            (serde_json::json!([low, high.to_uppercase()]), 13041),
+            (serde_json::json!(vec![low.clone(); 256]), 13051),
+        ];
+        for (condition_ids, expected) in cases {
+            let body = serde_json::json!({"condition_ids": condition_ids, "participants": records});
+            assert_eq!(error_code(&router, &body).await, expected, "{body}");
+        }
+        let body = serde_json::json!({"condition_id": low, "condition_ids": [low, high], "participants": records});
+        assert_eq!(error_code(&router, &body).await, 13041);
+    }
+
+    async fn error_code(router: &axum::Router, body: &serde_json::Value) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/ctf/convert")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let error: serde_json::Value = serde_json::from_slice(&bytes).expect("error body");
+        error["code"].clone()
     }
 }

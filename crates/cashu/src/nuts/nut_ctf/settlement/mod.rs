@@ -20,8 +20,9 @@ pub use refund::{
     verify_pay_to_unlock_refund,
 };
 pub use request::{
-    validate_ctf_range_authorization, CtfConvertAdmission, CtfConvertMode, CtfSettlementLimits,
-    CtfSettlementParticipant, CtfSettlementRequest, CtfSettlementResponse, ParticipantMode,
+    validate_ctf_range_authorization, CtfConvertAdmission, CtfConvertMode,
+    CtfJointSettlementRequest, CtfSettlementLimits, CtfSettlementParticipant, CtfSettlementRequest,
+    CtfSettlementResponse, ParticipantMode,
 };
 pub use settings::{
     NutCtfSettlementSettings, NutCtfSettlementSettingsError, NutCtfSplitMergeSettings,
@@ -39,6 +40,13 @@ pub enum Error {
     /// The v1 parent collection was not the root collection.
     #[error("parent_collection_id must be omitted or all zero in v1")]
     NonRootParentCollection,
+    /// `condition_ids` was not two or more strictly ascending 32-byte
+    /// lowercase hexadecimal values, or the request also had `condition_id`.
+    #[error("condition_ids must be two or more ascending condition IDs in place of condition_id")]
+    InvalidConditionIds,
+    /// `condition_ids` lists more conditions than any `max_depth` allows.
+    #[error("condition_ids lists more conditions than max_depth allows")]
+    TooManyConditions,
     /// A decimal string was not the minimal unsigned representation.
     #[error("{field} must be a minimal unsigned decimal string")]
     InvalidDecimal {

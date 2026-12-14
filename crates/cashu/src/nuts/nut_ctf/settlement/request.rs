@@ -19,9 +19,13 @@ use crate::nuts::nut01::PublicKey;
 use crate::nuts::nut02::Id;
 use crate::nuts::nut10::SpendingConditions;
 use crate::nuts::nut12::ProofDleq;
-use crate::nuts::nut_ctf::CtfConvertRequest;
+use crate::nuts::nut_ctf::{compute_joint_id, CtfConvertRequest};
 use crate::secret::Secret;
 use crate::{Amount, SECP256K1};
+
+/// The most conditions of a joint settlement: the largest `max_depth` that a
+/// mint can advertise.
+const MAX_JOINT_CONDITIONS: usize = u8::MAX as usize;
 
 /// Advertised structural limits applied before expensive settlement validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +127,15 @@ impl<'a> CtfConvertAdmission<'a> {
             return Err(Error::WrongRequestMode);
         }
         CtfSettlementRequest::decode_admitted(self.bytes)
+    }
+
+    /// Strictly decode an admitted multi-party request with `condition_ids`,
+    /// a joint settlement.
+    pub fn decode_joint_multi_party(self) -> Result<CtfJointSettlementRequest, Error> {
+        if self.mode != CtfConvertMode::MultiParty {
+            return Err(Error::WrongRequestMode);
+        }
+        CtfJointSettlementRequest::decode_admitted(self.bytes)
     }
 
     /// Decode an admitted legacy single-party request without changing its wire.
@@ -295,13 +308,7 @@ impl CtfSettlementRequest {
     fn decode_admitted(bytes: &[u8]) -> Result<Self, Error> {
         let wire: SettlementRequestWire = serde_json::from_slice(bytes)?;
         let condition_id = CanonicalHash::parse(&wire.condition_id, "condition_id")?;
-        let parent_collection_id = match wire.parent_collection_id {
-            Some(parent) => CanonicalHash::parse(&parent, "parent_collection_id")?,
-            None => CanonicalHash::from_bytes([0; 32]),
-        };
-        if !parent_collection_id.is_zero() {
-            return Err(Error::NonRootParentCollection);
-        }
+        let parent_collection_id = root_parent_collection(wire.parent_collection_id)?;
         let participants = wire
             .participants
             .into_iter()
@@ -476,6 +483,142 @@ impl CtfSettlementRequest {
     }
 }
 
+/// Strict multi-party request over two or more conditions, a joint settlement
+/// (NUT-CTF-settle). It has `condition_ids` in place of `condition_id`.
+///
+/// It is a [`CtfSettlementRequest`] whose `condition_id` is the `joint_id` of
+/// the listed conditions and whose `parent_collection_id` is zero, so its
+/// canonical bytes are `joint_id || 32 zero bytes || participant records`,
+/// and `request_digest` and `coordinator_digest` commit to the list. The
+/// fields are private: a value always has a valid list and that `joint_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CtfJointSettlementRequest {
+    condition_ids: Vec<CanonicalHash>,
+    settlement: CtfSettlementRequest,
+}
+
+impl fmt::Debug for CtfJointSettlementRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CtfJointSettlementRequest")
+            .field("condition_count", &self.condition_ids.len())
+            .field("participant_count", &self.settlement.participants.len())
+            .finish()
+    }
+}
+
+impl CtfJointSettlementRequest {
+    /// A joint settlement over `condition_ids`: two or more condition IDs in
+    /// strictly ascending byte order.
+    pub fn new(
+        condition_ids: Vec<CanonicalHash>,
+        participants: Vec<CtfSettlementParticipant>,
+        coordinator_sig: Option<Signature>,
+    ) -> Result<Self, Error> {
+        if condition_ids.len() > MAX_JOINT_CONDITIONS {
+            return Err(Error::TooManyConditions);
+        }
+        if condition_ids.len() < 2 || !condition_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(Error::InvalidConditionIds);
+        }
+        let ids = condition_ids
+            .iter()
+            .map(|id| id.to_bytes())
+            .collect::<Vec<_>>();
+        let settlement = CtfSettlementRequest {
+            condition_id: CanonicalHash::from_bytes(compute_joint_id(&ids)),
+            parent_collection_id: CanonicalHash::from_bytes([0; 32]),
+            participants,
+            coordinator_sig,
+        };
+        Ok(Self {
+            condition_ids,
+            settlement,
+        })
+    }
+
+    /// Bound raw JSON structure before strictly decoding keys and proofs.
+    pub fn decode(bytes: &[u8], limits: CtfSettlementLimits) -> Result<Self, Error> {
+        CtfConvertAdmission::preflight(bytes, limits)?.decode_joint_multi_party()
+    }
+
+    fn decode_admitted(bytes: &[u8]) -> Result<Self, Error> {
+        let wire: JointSettlementRequestWire = serde_json::from_slice(bytes)?;
+        // A request must not name its conditions twice.
+        if wire.condition_id.is_some() {
+            return Err(Error::InvalidConditionIds);
+        }
+        let condition_ids = wire
+            .condition_ids
+            .as_array()
+            .ok_or(Error::InvalidConditionIds)?
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .and_then(|id| CanonicalHash::parse(id, "condition_ids").ok())
+                    .ok_or(Error::InvalidConditionIds)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        root_parent_collection(wire.parent_collection_id)?;
+        let participants = wire
+            .participants
+            .into_iter()
+            .map(CtfSettlementParticipant::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let coordinator_sig = parse_coordinator_signature(wire.coordinator_sig)?;
+        Self::new(condition_ids, participants, coordinator_sig)
+    }
+
+    /// The listed conditions, in ascending order.
+    pub fn condition_ids(&self) -> &[CanonicalHash] {
+        &self.condition_ids
+    }
+
+    /// `tagged_hash("Cashu_joint_conditions", condition_ids[0] || ...)`.
+    pub fn joint_id(&self) -> CanonicalHash {
+        self.settlement.condition_id
+    }
+
+    /// The settlement whose canonical bytes and digests are those of this
+    /// request. Its `condition_id` is `joint_id`, which names no condition.
+    pub fn settlement(&self) -> &CtfSettlementRequest {
+        &self.settlement
+    }
+
+    /// The same request with another coordinator signature.
+    pub fn with_coordinator_sig(mut self, coordinator_sig: Option<Signature>) -> Self {
+        self.settlement.coordinator_sig = coordinator_sig;
+        self
+    }
+
+    /// Compute the canonical idempotency key, which commits to the list.
+    pub fn request_digest(&self) -> Result<CanonicalHash, Error> {
+        self.settlement.request_digest()
+    }
+
+    /// Compute the BIP-340 coordinator message digest, which commits to the list.
+    pub fn coordinator_digest(&self) -> Result<CanonicalHash, Error> {
+        self.settlement.coordinator_digest()
+    }
+}
+
+impl Serialize for CtfJointSettlementRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let settlement = &self.settlement;
+        let field_count = 2 + usize::from(settlement.coordinator_sig.is_some());
+        let mut request = serializer.serialize_struct("CtfJointSettlementRequest", field_count)?;
+        request.serialize_field("condition_ids", &self.condition_ids)?;
+        request.serialize_field("participants", &ParticipantSlice(&settlement.participants))?;
+        if let Some(signature) = settlement.coordinator_sig {
+            request.serialize_field("coordinator_sig", &signature.to_string())?;
+        }
+        request.end()
+    }
+}
+
 /// Validate one fixed-input CTF pool authorization before a settlement selection exists.
 ///
 /// Raw request-byte admission is deliberately outside this typed primitive because the
@@ -555,6 +698,13 @@ fn checked_legacy_count(request: &Map<String, Value>, field: &'static str) -> Re
 }
 
 fn preflight_multi_party_value(value: &Value, limits: CtfSettlementLimits) -> Result<(), Error> {
+    if value
+        .get("condition_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|condition_ids| condition_ids.len() > MAX_JOINT_CONDITIONS)
+    {
+        return Err(Error::TooManyConditions);
+    }
     let participants = value
         .get("participants")
         .and_then(Value::as_array)
@@ -711,6 +861,34 @@ struct SettlementRequestWire {
     participants: Vec<ParticipantWire>,
     #[serde(default, deserialize_with = "deserialize_present")]
     coordinator_sig: Option<Value>,
+}
+
+/// The wire of a joint settlement. `condition_id` is read only to reject a
+/// request that has both members, and `condition_ids` is checked after
+/// decoding, so that every defect of the list has one error.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JointSettlementRequestWire {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    condition_id: Option<Value>,
+    condition_ids: Value,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    parent_collection_id: Option<String>,
+    participants: Vec<ParticipantWire>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    coordinator_sig: Option<Value>,
+}
+
+/// The reserved parent collection: omitted or all zero.
+fn root_parent_collection(parent: Option<String>) -> Result<CanonicalHash, Error> {
+    let parent_collection_id = match parent {
+        Some(parent) => CanonicalHash::parse(&parent, "parent_collection_id")?,
+        None => CanonicalHash::from_bytes([0; 32]),
+    };
+    if !parent_collection_id.is_zero() {
+        return Err(Error::NonRootParentCollection);
+    }
+    Ok(parent_collection_id)
 }
 
 #[derive(Deserialize)]
