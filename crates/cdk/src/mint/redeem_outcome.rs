@@ -536,7 +536,8 @@ impl Mint {
 
     /// Recompute the stored identity of a conditional keyset from its
     /// components: each root collection ID from its condition and collection
-    /// string, and the nested collection ID from the root collection IDs. The
+    /// string, the nested collection ID from the root collection IDs, and the
+    /// ID of a nested keyset from its signing keys and components. The
     /// condition IDs ascend strictly. Any difference is rejected (13017).
     async fn verify_conditional_keyset_identity(
         &self,
@@ -573,6 +574,7 @@ impl Mint {
             .windows(2)
             .any(|pair| pair[0].condition_id >= pair[1].condition_id)
             || stored.map(|(_, _, collection_id)| collection_id) != Some(to_hex(&collection_id))
+            || (components.len() > 1 && !self.nested_keyset_id_matches(keyset_id, components))
         {
             return Err(mismatch());
         }

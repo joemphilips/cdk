@@ -11,10 +11,10 @@ use cdk_common::nuts::Proofs;
 
 use super::nested_tests::{
     code, nested_proofs, nested_test_mint, regular_proofs, root_component, set_max_depth,
-    store_nested_keyset,
+    store_mismatched_keyset, store_nested_keyset,
 };
 use super::*;
-use crate::mint::ctf_conservation::MAX_JOINT_OUTCOMES;
+use crate::mint::ctf_conservation::{JointCoverageResolver, MAX_JOINT_OUTCOMES};
 
 /// The two-level split of 100 of the table "Joint Examples".
 const SPLIT: [(&str, u64); 3] = [("PARTY_A∧HI", 99), ("PARTY_A∧LO", 99), ("PARTY_B", 99)];
@@ -459,31 +459,45 @@ async fn entry_keys_and_keysets_must_match_the_stored_metadata() {
 
     let cases = [
         // A conditional keyset under "*", a regular keyset under a collection ID.
-        (with_output("*".to_string(), keyset("PARTY_A")), regular),
-        (with_output(key("PARTY_A"), keyset("*")), regular),
+        ("*".to_string(), keyset("PARTY_A"), regular),
+        (key("PARTY_A"), keyset("*"), conditional),
         // A key that is the ID of another collection.
-        (
-            with_output(key("PARTY_A∧LO"), keyset("PARTY_A∧HI")),
-            conditional,
-        ),
-        (with_output(key("PARTY_A"), keyset("PARTY_B")), conditional),
+        (key("PARTY_A∧LO"), keyset("PARTY_A∧HI"), conditional),
+        (key("PARTY_A"), keyset("PARTY_B"), conditional),
         // A collection string as key.
-        (
-            with_output("PARTY_A".to_string(), keyset("PARTY_A")),
-            conditional,
-        ),
+        ("PARTY_A".to_string(), keyset("PARTY_A"), conditional),
         // Keysets with a component of a condition that is not listed.
         (
-            with_output(key_of(&mint, "YES", unlisted["YES"]).await, unlisted["YES"]),
+            key_of(&mint, "YES", unlisted["YES"]).await,
+            unlisted["YES"],
             conditional,
         ),
         (
-            with_output(key_of(&mint, "", unlisted_nested).await, unlisted_nested),
+            key_of(&mint, "", unlisted_nested).await,
+            unlisted_nested,
             conditional,
         ),
     ];
-    for (request, expected) in cases {
-        assert_eq!(rejection(&mint, request).await, expected);
+    // Each entry is rejected by the resolver alone, where the conservation
+    // rule cannot stand in for a missing check, and then in a request.
+    let mut conditions = Vec::new();
+    for condition_id in &joint.condition_ids {
+        let condition = mint.localstore().get_condition(condition_id).await;
+        conditions.push(condition.unwrap().expect("a registered condition"));
+    }
+    let resolver = JointCoverageResolver::new(&mint, &conditions).unwrap();
+    let resolve = |key: String, keyset: Id| {
+        let outputs = create_premint(&mint, keyset, Amount::from(1)).0;
+        let resolver = &resolver;
+        async move { resolver.resolve_output_entry(&key, &outputs).await }
+    };
+    for name in ["*", "PARTY_A", "PARTY_A∧HI"] {
+        resolve(key(name), keyset(name)).await.expect(name);
+    }
+    for (key, keyset, expected) in cases {
+        let error = resolve(key.clone(), keyset).await.unwrap_err();
+        assert_eq!(code(error), expected);
+        assert_eq!(rejection(&mint, with_output(key, keyset)).await, expected);
     }
 
     // A conditional keyset under "*" on the input side.
@@ -551,13 +565,17 @@ async fn stored_keyset_identity_is_recomputed() {
         bytes.try_into().unwrap()
     };
     let b_hi = to_hex(&compute_nested_collection_id(&[id(&party_b), id(&hi)]).unwrap());
-    let forged_nested = store_forged_keyset(&mint, vec![party_a, lo], Some(&b_hi)).await;
+    let rows = vec![party_a.clone(), lo.clone()];
+    let forged_nested = store_forged_keyset(&mint, rows, Some(&b_hi)).await;
+    // The genuine rows of PARTY_A∧LO, with its ID, under the signing keys
+    // and the keyset ID of PARTY_B∧HI.
+    let mismatched = store_mismatched_keyset(&mint, vec![party_b, hi], vec![party_a, lo]).await;
 
-    // Both keysets claim the cover of PARTY_A∧LO, so each request conserves
+    // Each keyset claims the cover of PARTY_A∧LO, so each request conserves
     // value if the mint trusts the stored identity.
     let deposit = regular_proofs(&mint, 100).await;
     let outputs = [("PARTY_A∧HI", 99), ("PARTY_B", 99)];
-    for forged in [forged_root, forged_nested] {
+    for forged in [forged_root, forged_nested, mismatched] {
         let (mut request, _) = joint.request(&mint, vec![("*", deposit.clone())], &outputs);
         let forged_outputs = create_premint(&mint, forged, Amount::from(99)).0;
         let forged_key = key_of(&mint, "", forged).await;
