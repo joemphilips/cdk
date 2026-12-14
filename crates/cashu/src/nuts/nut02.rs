@@ -1246,6 +1246,33 @@ mod test {
         assert_eq!(nested.to_string(), hash(&preimage));
     }
 
+    /// The keyset ID vectors of the NUT-CTF-split-merge test file, on the
+    /// keys of the first NUT-02 version 2 vector.
+    #[test]
+    fn test_v2_from_data_nested_matches_the_protocol_test_vectors() {
+        let unit = CurrencyUnit::Sat;
+        let keys: Keys = serde_json::from_str(SHORT_KEYSET).unwrap();
+        let election = (
+            "a1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd",
+            "74a6ab5ca7d84a6b920d0359acdc60fa381e1ec52d1705f14c8abd85ed73f880",
+        );
+        let btc_price = (
+            "b2c3d4e5f67890123456789012345678901234567890123456789012345678ef",
+            "f040868cae811647c769354135c53267459ab741b2295cc0df095be6eb6b94bb",
+        );
+        let id = |components: &[(&str, &str)]| {
+            Id::v2_from_data_nested(&keys, &unit, 100, Some(2059210353), components).to_string()
+        };
+        assert_eq!(
+            id(&[election]),
+            "01064c53ecb3e8252625d014bc3e90d1c10068e759824c5f5ba18203cb410fbe60"
+        );
+        assert_eq!(
+            id(&[election, btc_price]),
+            "0133e86dc1b9b89186b867fac8dd0c5481274c900c0f5f85103d77fc21619312b9"
+        );
+    }
+
     #[test]
     fn test_from_short_keyset_id_prefix_too_short() {
         let v1_info = KeySetInfo {
