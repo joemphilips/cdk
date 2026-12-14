@@ -181,12 +181,13 @@ pub struct RegisterConditionRequest {
 
 impl RegisterConditionRequest {
     /// Return the non-zero `parent_collection_id`, or `None` when it is absent
-    /// or all zeros. Anything other than 64 hex characters is an error.
+    /// or all zeros. Anything other than 64 lowercase hex characters is an
+    /// error.
     pub fn nested_parent_collection_id(&self) -> Result<Option<[u8; 32]>, Error> {
         let Some(hex) = self.parent_collection_id.as_deref() else {
             return Ok(None);
         };
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_lower_hex_32(hex) {
             return Err(Error::InvalidParentCollectionOrDepth);
         }
         let bytes: [u8; 32] = from_hex(hex)?
@@ -1029,9 +1030,9 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 /// Convert hex string to bytes
 pub fn from_hex(hex: &str) -> Result<Vec<u8>, Error> {
-    // Slicing a string inside a multi-byte character panics, so only ASCII
-    // reaches the slices below.
-    if hex.len() % 2 != 0 || !hex.is_ascii() {
+    // Slicing a string inside a multi-byte character panics, and
+    // `from_str_radix` accepts a leading `+`, so only hex digits reach them.
+    if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Error::InvalidConditionId);
     }
     (0..hex.len())
@@ -1680,8 +1681,10 @@ mod tests {
         assert_eq!(parse(None).unwrap(), None);
         assert_eq!(parse(Some(ZERO_COLLECTION_ID.to_string())).unwrap(), None);
         assert_eq!(parse(Some("ab".repeat(32))).unwrap(), Some([0xab; 32]));
-        assert_eq!(parse(Some("AB".repeat(32))).unwrap(), Some([0xab; 32]));
+        // A 32-byte ID on the wire is lowercase, as everywhere in nested
+        // collections and joint requests.
         for invalid in [
+            &"AB".repeat(32),
             "",
             "ab",
             &"ab".repeat(33),
