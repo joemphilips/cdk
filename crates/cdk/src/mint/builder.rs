@@ -447,8 +447,33 @@ impl MintBuilder {
         mut self,
         settings: NutCtfSettlementSettings,
     ) -> Result<Self, NutCtfSettlementSettingsError> {
-        self.mint_info.nuts.nut_ctf_split_merge =
-            Some(NutCtfSplitMergeSettings::single_party(true).with_multi_party(settings)?);
+        let max_depth = self
+            .mint_info
+            .nuts
+            .nut_ctf_split_merge
+            .as_ref()
+            .map_or(1, NutCtfSplitMergeSettings::max_depth);
+        self.mint_info.nuts.nut_ctf_split_merge = Some(
+            NutCtfSplitMergeSettings::single_party(true)
+                .with_max_depth(max_depth)?
+                .with_multi_party(settings)?,
+        );
+        Ok(self)
+    }
+
+    /// Advertise the largest supported nested collection depth (NUT-CTF-split-merge).
+    #[cfg(feature = "conditional-tokens")]
+    pub fn with_ctf_max_depth(
+        mut self,
+        max_depth: u8,
+    ) -> Result<Self, NutCtfSettlementSettingsError> {
+        let settings = self
+            .mint_info
+            .nuts
+            .nut_ctf_split_merge
+            .take()
+            .unwrap_or_default();
+        self.mint_info.nuts.nut_ctf_split_merge = Some(settings.with_max_depth(max_depth)?);
         Ok(self)
     }
 
@@ -1279,6 +1304,27 @@ mod tests {
         assert_eq!(limits.max_request_bytes, 1_048_576);
         assert_eq!(limits.max_pool_entries, 128);
         assert_eq!(advertised.max_expiry_seconds(), 86_400);
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[tokio::test]
+    async fn ctf_max_depth_is_advertised_and_kept_with_settlement_settings() {
+        let localstore = Arc::new(memory::empty().await.expect("mint db"));
+        let settlement = NutCtfSettlementSettings::new(32, 512, 512, 1_048_576, 86_400, 128)
+            .expect("settlement settings");
+        let builder = MintBuilder::new(localstore)
+            .with_ctf_max_depth(2)
+            .expect("max depth")
+            .with_ctf_settlement_settings(settlement)
+            .expect("settlement advertisement");
+        let advertised = builder
+            .current_mint_info()
+            .nuts
+            .nut_ctf_split_merge
+            .expect("split/merge settings");
+        assert_eq!(advertised.max_depth(), 2);
+        assert!(advertised.multi_party().is_some());
+        assert!(builder.with_ctf_max_depth(0).is_err());
     }
 
     /// A mint reads the info that an older version of it stored with

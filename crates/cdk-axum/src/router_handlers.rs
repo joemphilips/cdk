@@ -2248,6 +2248,7 @@ mod oracle_evidence_http_tests {
                 announcements: vec![announcement],
                 collateral: Some("sat".to_string()),
                 outcome_collections: Some(vec!["YES".to_string(), "NO".to_string()]),
+                parent_collection_id: None,
                 fee: None,
                 outputs: None,
                 condition_type: "enum".to_string(),

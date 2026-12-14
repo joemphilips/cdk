@@ -597,6 +597,10 @@ pub enum Error {
     #[cfg(feature = "conditional-tokens")]
     #[error("Condition does not accept an attestation")]
     ConditionNotAcceptingAttestation,
+    /// Invalid parent collection or depth (13051)
+    #[cfg(feature = "conditional-tokens")]
+    #[error("Invalid parent collection or depth")]
+    InvalidParentCollectionOrDepth,
     /// Invalid numeric range (13030)
     #[cfg(feature = "conditional-tokens")]
     #[error("Invalid numeric range")]
@@ -806,6 +810,28 @@ mod tests {
         assert!(max_outputs.is_definitive_failure());
     }
 
+    #[cfg(feature = "conditional-tokens")]
+    #[test]
+    fn invalid_parent_collection_or_depth_uses_code_13051() {
+        let response = ErrorResponse::from(Error::InvalidParentCollectionOrDepth);
+        assert_eq!(response.code, ErrorCode::InvalidParentCollectionOrDepth);
+        assert_eq!(response.code.to_code(), 13051);
+        assert_eq!(response.detail, "Invalid parent collection or depth");
+        assert_eq!(
+            ErrorCode::from_code(13051),
+            ErrorCode::InvalidParentCollectionOrDepth
+        );
+        assert!(Error::InvalidParentCollectionOrDepth.is_definitive_failure());
+        assert!(matches!(
+            Error::from(cashu::nuts::nut_ctf::Error::InvalidParentCollectionOrDepth),
+            Error::InvalidParentCollectionOrDepth
+        ));
+        assert!(matches!(
+            Error::from(cashu::nuts::nut_ctf::Error::ConvertPayoffFeeViolation),
+            Error::ConvertPayoffFeeViolation
+        ));
+    }
+
     #[cfg(feature = "mint")]
     #[test]
     fn payment_backend_error_response_redacts_backend_detail() {
@@ -957,6 +983,7 @@ impl Error {
             | Self::FullSetOrSingleElementPartition
             | Self::ConflictingOracleAttestations
             | Self::ConditionNotAcceptingAttestation
+            | Self::InvalidParentCollectionOrDepth
             | Self::OracleThresholdNotMet
             | Self::ConditionAlreadyExists
             | Self::OverlappingOutcomeCollections
@@ -1418,6 +1445,11 @@ impl From<Error> for ErrorResponse {
                 detail: err.to_string(),
             },
             #[cfg(feature = "conditional-tokens")]
+            Error::InvalidParentCollectionOrDepth => ErrorResponse {
+                code: ErrorCode::InvalidParentCollectionOrDepth,
+                detail: err.to_string(),
+            },
+            #[cfg(feature = "conditional-tokens")]
             Error::InvalidNumericRange => ErrorResponse {
                 code: ErrorCode::InvalidNumericRange,
                 detail: err.to_string(),
@@ -1765,6 +1797,9 @@ pub enum ErrorCode {
     /// Condition does not accept an attestation (13050)
     #[cfg(feature = "conditional-tokens")]
     ConditionNotAcceptingAttestation,
+    /// Invalid parent collection or depth (13051)
+    #[cfg(feature = "conditional-tokens")]
+    InvalidParentCollectionOrDepth,
     /// Invalid numeric range (13030)
     #[cfg(feature = "conditional-tokens")]
     InvalidNumericRange,
@@ -1913,6 +1948,8 @@ impl ErrorCode {
             #[cfg(feature = "conditional-tokens")]
             13050 => Self::ConditionNotAcceptingAttestation,
             #[cfg(feature = "conditional-tokens")]
+            13051 => Self::InvalidParentCollectionOrDepth,
+            #[cfg(feature = "conditional-tokens")]
             13030 => Self::InvalidNumericRange,
             #[cfg(feature = "conditional-tokens")]
             13031 => Self::DigitSignatureVerificationFailed,
@@ -2025,6 +2062,8 @@ impl ErrorCode {
             Self::ConflictingOracleAttestations => 13049,
             #[cfg(feature = "conditional-tokens")]
             Self::ConditionNotAcceptingAttestation => 13050,
+            #[cfg(feature = "conditional-tokens")]
+            Self::InvalidParentCollectionOrDepth => 13051,
             #[cfg(feature = "conditional-tokens")]
             Self::InvalidNumericRange => 13030,
             #[cfg(feature = "conditional-tokens")]
@@ -2163,6 +2202,12 @@ impl From<cashu::nuts::nut_ctf::Error> for Error {
             }
             cashu::nuts::nut_ctf::Error::PayoutCalculationOverflow => {
                 Self::PayoutCalculationOverflow
+            }
+            cashu::nuts::nut_ctf::Error::ConvertPayoffFeeViolation => {
+                Self::ConvertPayoffFeeViolation
+            }
+            cashu::nuts::nut_ctf::Error::InvalidParentCollectionOrDepth => {
+                Self::InvalidParentCollectionOrDepth
             }
         }
     }

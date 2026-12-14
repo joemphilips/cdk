@@ -164,6 +164,7 @@ async fn split_collateral(mint: &Mint, resolved: bool) -> HashMap<String, Proofs
             announcements: vec![announcement],
             collateral: Some("sat".to_string()),
             outcome_collections: Some(vec!["YES".to_string(), "NO".to_string()]),
+            parent_collection_id: None,
             fee: None,
             outputs: None,
             condition_type: "enum".to_string(),

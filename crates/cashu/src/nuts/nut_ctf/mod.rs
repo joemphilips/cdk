@@ -97,6 +97,12 @@ pub enum Error {
     /// Payout calculation overflow (NUT-CTF-numeric)
     #[error("Payout calculation overflow")]
     PayoutCalculationOverflow,
+    /// Convert payoff/fee violation (NUT-CTF-split-merge, 13041)
+    #[error("Convert payoff/fee violation")]
+    ConvertPayoffFeeViolation,
+    /// Invalid parent collection or depth (NUT-CTF-split-merge, 13051)
+    #[error("Invalid parent collection or depth")]
+    InvalidParentCollectionOrDepth,
 }
 
 /// Zero collection ID (32 zero bytes)
@@ -148,6 +154,10 @@ pub struct RegisterConditionRequest {
     /// Outcome collections to create keysets for. Omitted means mint default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome_collections: Option<Vec<String>>,
+    /// Parent collection for nested keysets (NUT-CTF-split-merge). Omitted or
+    /// all zeros registers a root condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_collection_id: Option<String>,
     /// Optional regular ecash proofs paying the registration fee.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fee: Option<Proofs>,
@@ -167,6 +177,23 @@ pub struct RegisterConditionRequest {
     /// Precision for numeric conditions (number of decimal places)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision: Option<i32>,
+}
+
+impl RegisterConditionRequest {
+    /// Return the non-zero `parent_collection_id`, or `None` when it is absent
+    /// or all zeros. Anything other than 64 hex characters is an error.
+    pub fn nested_parent_collection_id(&self) -> Result<Option<[u8; 32]>, Error> {
+        let Some(hex) = self.parent_collection_id.as_deref() else {
+            return Ok(None);
+        };
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::InvalidParentCollectionOrDepth);
+        }
+        let bytes: [u8; 32] = from_hex(hex)?
+            .try_into()
+            .map_err(|_| Error::InvalidParentCollectionOrDepth)?;
+        Ok((bytes != [0u8; 32]).then_some(bytes))
+    }
 }
 
 fn default_condition_type() -> String {
@@ -367,6 +394,48 @@ pub struct CtfConvertRequest {
     pub outputs: HashMap<String, Vec<BlindedMessage>>,
 }
 
+/// POST /v1/ctf/convert request body of a joint convert over two or more
+/// conditions (NUT-CTF-split-merge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtfJointConvertRequest {
+    /// Condition identifiers in ascending byte order.
+    pub condition_ids: Vec<String>,
+    /// Input proofs per outcome collection ID, or "*" for collateral.
+    #[serde(deserialize_with = "deserialize_unique_map")]
+    pub inputs: HashMap<String, Proofs>,
+    /// Output blinded messages per outcome collection ID, or "*" for collateral.
+    #[serde(deserialize_with = "deserialize_unique_map")]
+    pub outputs: HashMap<String, Vec<BlindedMessage>>,
+}
+
+fn is_lower_hex_32(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl CtfJointConvertRequest {
+    /// Check the request shape: two or more condition IDs, each 64 lowercase
+    /// hex characters, strictly ascending; every map key is `"*"` or 64
+    /// lowercase hex characters.
+    pub fn validate_shape(&self) -> Result<(), Error> {
+        if self.condition_ids.len() < 2
+            || !self.condition_ids.iter().all(|id| is_lower_hex_32(id))
+            // Lowercase hex of equal length orders like its bytes.
+            || !self.condition_ids.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        if !self
+            .inputs
+            .keys()
+            .chain(self.outputs.keys())
+            .all(|key| key == "*" || is_lower_hex_32(key))
+        {
+            return Err(Error::ConvertPayoffFeeViolation);
+        }
+        Ok(())
+    }
+}
+
 /// POST /v1/ctf/convert response body
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CtfConvertResponse {
@@ -484,15 +553,31 @@ pub struct ConditionalKeySetInfo {
     pub input_fee_ppk: Option<u64>,
     /// Final expiry timestamp
     pub final_expiry: Option<u64>,
-    /// Condition identifier
-    pub condition_id: String,
-    /// Outcome collection string
-    pub outcome_collection: String,
-    /// Outcome collection identifier
+    /// Condition identifier. Absent for a nested keyset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_id: Option<String>,
+    /// Outcome collection string. Absent for a nested keyset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_collection: Option<String>,
+    /// Outcome collection identifier (the nested collection ID for a nested keyset)
     pub outcome_collection_id: String,
+    /// Components of a nested keyset, ordered by ascending condition ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<Vec<NestedComponent>>,
     /// Unix timestamp when this keyset was registered
     #[serde(default)]
     pub registered_at: u64,
+}
+
+/// One root component of a nested keyset (NUT-CTF-split-merge).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedComponent {
+    /// Condition identifier
+    pub condition_id: String,
+    /// Canonical outcome collection string
+    pub outcome_collection: String,
+    /// Root outcome collection identifier
+    pub outcome_collection_id: String,
 }
 
 /// GET /v1/conditional_keysets query parameters
@@ -737,6 +822,34 @@ pub fn compute_outcome_collection_id(
         let (result_xonly, _parity) = result.x_only_public_key();
         Ok(result_xonly.serialize())
     }
+}
+
+/// Compute the ID of a nested collection from the `outcome_collection_id`
+/// values of its root components (NUT-CTF-split-merge).
+///
+/// ```text
+/// nested_collection_id = x_only(lift_x(id_1) + ... + lift_x(id_k))
+/// ```
+///
+/// Needs at least two components. The result does not depend on their order.
+pub fn compute_nested_collection_id(component_ids: &[[u8; 32]]) -> Result<[u8; 32], Error> {
+    use bitcoin::secp256k1::{Parity, PublicKey as SecpPublicKey, XOnlyPublicKey};
+
+    if component_ids.len() < 2 {
+        return Err(Error::InvalidParentCollectionOrDepth);
+    }
+    let points = component_ids
+        .iter()
+        .map(|id| {
+            XOnlyPublicKey::from_slice(id)
+                .map(|x| SecpPublicKey::from_x_only_public_key(x, Parity::Even))
+                .map_err(|_| Error::EcPointOperationFailed)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<&SecpPublicKey> = points.iter().collect();
+    // `combine_keys` fails only when the whole sum is the point at infinity.
+    let sum = SecpPublicKey::combine_keys(&refs).map_err(|_| Error::EcPointOperationFailed)?;
+    Ok(sum.x_only_public_key().0.serialize())
 }
 
 /// Escape a single outcome component for an outcome collection string.
@@ -1295,5 +1408,260 @@ mod tests {
         let deser: OracleWitness = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(witness, deser);
         assert_eq!(deser.oracle_sigs[0].digit_sigs.as_ref().unwrap().len(), 2);
+    }
+
+    fn root_id(condition_id: [u8; 32], collection: &str) -> [u8; 32] {
+        compute_outcome_collection_id(&[0u8; 32], &condition_id, collection).unwrap()
+    }
+
+    #[test]
+    fn nested_collection_id_does_not_depend_on_component_order() {
+        let a = root_id([0xa1; 32], "PARTY_A");
+        let b = root_id([0xb2; 32], "UP");
+        let c = root_id([0xc3; 32], "LO");
+        let ab = compute_nested_collection_id(&[a, b]).unwrap();
+        assert_eq!(ab, compute_nested_collection_id(&[b, a]).unwrap());
+
+        let abc = compute_nested_collection_id(&[a, b, c]).unwrap();
+        for order in [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+            assert_eq!(abc, compute_nested_collection_id(&order).unwrap());
+        }
+        assert_ne!(abc, ab);
+    }
+
+    #[test]
+    fn nested_collection_id_at_depth_two_equals_chained_helper() {
+        let (cid_a, cid_b) = ([0xa1; 32], [0xb2; 32]);
+        let a = root_id(cid_a, "PARTY_A");
+        let b = root_id(cid_b, "UP");
+        let nested = compute_nested_collection_id(&[a, b]).unwrap();
+        assert_eq!(
+            nested,
+            compute_outcome_collection_id(&a, &cid_b, "UP").unwrap()
+        );
+        assert_eq!(
+            nested,
+            compute_outcome_collection_id(&b, &cid_a, "PARTY_A").unwrap()
+        );
+    }
+
+    #[test]
+    fn nested_collection_id_rejects_invalid_input() {
+        let a = root_id([0xa1; 32], "PARTY_A");
+        assert!(matches!(
+            compute_nested_collection_id(&[]),
+            Err(Error::InvalidParentCollectionOrDepth)
+        ));
+        assert!(matches!(
+            compute_nested_collection_id(&[a]),
+            Err(Error::InvalidParentCollectionOrDepth)
+        ));
+        // x = 0 is not on secp256k1 (0^3 + 7 is not a square mod p).
+        assert!(matches!(
+            compute_nested_collection_id(&[a, [0u8; 32]]),
+            Err(Error::EcPointOperationFailed)
+        ));
+        // x >= p is not a valid coordinate.
+        assert!(matches!(
+            compute_nested_collection_id(&[a, [0xff; 32]]),
+            Err(Error::EcPointOperationFailed)
+        ));
+        // P + P is 2P, not infinity: lift_x never yields both P and -P.
+        assert!(compute_nested_collection_id(&[a, a]).is_ok());
+    }
+
+    #[test]
+    fn register_request_parent_collection_id_parsing() {
+        let parse = |value: Option<String>| -> Result<Option<[u8; 32]>, Error> {
+            let mut json = serde_json::json!({"announcements": []});
+            if let Some(value) = value {
+                json["parent_collection_id"] = serde_json::Value::String(value);
+            }
+            let request: RegisterConditionRequest = serde_json::from_value(json).unwrap();
+            request.nested_parent_collection_id()
+        };
+        assert_eq!(parse(None).unwrap(), None);
+        assert_eq!(parse(Some(ZERO_COLLECTION_ID.to_string())).unwrap(), None);
+        assert_eq!(parse(Some("ab".repeat(32))).unwrap(), Some([0xab; 32]));
+        assert_eq!(parse(Some("AB".repeat(32))).unwrap(), Some([0xab; 32]));
+        for invalid in [
+            "",
+            "ab",
+            &"ab".repeat(33),
+            &"zz".repeat(32),
+            &"é".repeat(32),
+        ] {
+            assert!(matches!(
+                parse(Some(invalid.to_string())),
+                Err(Error::InvalidParentCollectionOrDepth)
+            ));
+        }
+
+        // Absent stays absent on the wire.
+        let request: RegisterConditionRequest =
+            serde_json::from_value(serde_json::json!({"announcements": []})).unwrap();
+        let json = serde_json::to_value(&request).unwrap();
+        assert!(json.get("parent_collection_id").is_none());
+    }
+
+    fn keyset_info(components: Option<Vec<NestedComponent>>) -> ConditionalKeySetInfo {
+        use std::str::FromStr;
+        let root = components.is_none();
+        ConditionalKeySetInfo {
+            id: Id::from_str("009a1f293253e41e").unwrap(),
+            unit: "sat".to_string(),
+            active: true,
+            input_fee_ppk: Some(100),
+            final_expiry: None,
+            condition_id: root.then(|| "a1".repeat(32)),
+            outcome_collection: root.then(|| "YES".to_string()),
+            outcome_collection_id: "c3".repeat(32),
+            components,
+            registered_at: 7,
+        }
+    }
+
+    #[test]
+    fn root_conditional_keyset_info_serializes_as_before() {
+        let expected = format!(
+            r#"{{"id":"009a1f293253e41e","unit":"sat","active":true,"input_fee_ppk":100,"final_expiry":null,"condition_id":"{}","outcome_collection":"YES","outcome_collection_id":"{}","registered_at":7}}"#,
+            "a1".repeat(32),
+            "c3".repeat(32)
+        );
+        assert_eq!(serde_json::to_string(&keyset_info(None)).unwrap(), expected);
+        let decoded: ConditionalKeySetInfo = serde_json::from_str(&expected).unwrap();
+        assert_eq!(decoded.condition_id, Some("a1".repeat(32)));
+        assert_eq!(decoded.outcome_collection.as_deref(), Some("YES"));
+        assert!(decoded.components.is_none());
+    }
+
+    #[test]
+    fn nested_conditional_keyset_info_has_components_in_place_of_root_fields() {
+        let components = vec![
+            NestedComponent {
+                condition_id: "a1".repeat(32),
+                outcome_collection: "PARTY_A".to_string(),
+                outcome_collection_id: "d4".repeat(32),
+            },
+            NestedComponent {
+                condition_id: "b2".repeat(32),
+                outcome_collection: "UP".to_string(),
+                outcome_collection_id: "e5".repeat(32),
+            },
+        ];
+        let json = serde_json::to_value(keyset_info(Some(components.clone()))).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": "009a1f293253e41e",
+                "unit": "sat",
+                "active": true,
+                "input_fee_ppk": 100,
+                "final_expiry": null,
+                "outcome_collection_id": "c3".repeat(32),
+                "components": [
+                    {
+                        "condition_id": "a1".repeat(32),
+                        "outcome_collection": "PARTY_A",
+                        "outcome_collection_id": "d4".repeat(32)
+                    },
+                    {
+                        "condition_id": "b2".repeat(32),
+                        "outcome_collection": "UP",
+                        "outcome_collection_id": "e5".repeat(32)
+                    }
+                ],
+                "registered_at": 7
+            })
+        );
+        let decoded: ConditionalKeySetInfo = serde_json::from_value(json).unwrap();
+        assert!(decoded.condition_id.is_none());
+        assert!(decoded.outcome_collection.is_none());
+        assert_eq!(decoded.components, Some(components));
+    }
+
+    fn joint_request(condition_ids: &[String], keys: &[&str]) -> CtfJointConvertRequest {
+        CtfJointConvertRequest {
+            condition_ids: condition_ids.to_vec(),
+            inputs: keys.iter().map(|k| (k.to_string(), Vec::new())).collect(),
+            outputs: keys.iter().map(|k| (k.to_string(), Vec::new())).collect(),
+        }
+    }
+
+    #[test]
+    fn joint_convert_shape_accepts_valid_request() {
+        let ids = ["a1".repeat(32), "b2".repeat(32), "c3".repeat(32)];
+        let key = "d4".repeat(32);
+        assert!(joint_request(&ids, &["*", &key]).validate_shape().is_ok());
+    }
+
+    #[test]
+    fn joint_convert_shape_requires_two_conditions() {
+        for ids in [vec![], vec!["a1".repeat(32)]] {
+            assert!(matches!(
+                joint_request(&ids, &["*"]).validate_shape(),
+                Err(Error::ConvertPayoffFeeViolation)
+            ));
+        }
+    }
+
+    #[test]
+    fn joint_convert_shape_requires_lowercase_hex_condition_ids() {
+        for bad in [
+            "A1".repeat(32),
+            "a1".repeat(31),
+            "zz".repeat(32),
+            "é".repeat(32),
+        ] {
+            let ids = ["00".repeat(32), bad];
+            assert!(matches!(
+                joint_request(&ids, &["*"]).validate_shape(),
+                Err(Error::ConvertPayoffFeeViolation)
+            ));
+        }
+    }
+
+    #[test]
+    fn joint_convert_shape_requires_strictly_ascending_condition_ids() {
+        let (low, high) = ("0f".repeat(32), "a0".repeat(32));
+        for ids in [[high.clone(), low.clone()], [low.clone(), low.clone()]] {
+            assert!(matches!(
+                joint_request(&ids, &["*"]).validate_shape(),
+                Err(Error::ConvertPayoffFeeViolation)
+            ));
+        }
+        assert!(joint_request(&[low, high], &["*"]).validate_shape().is_ok());
+    }
+
+    #[test]
+    fn joint_convert_shape_requires_star_or_lowercase_hex_keys() {
+        let ids = ["a1".repeat(32), "b2".repeat(32)];
+        for bad in ["YES", "**", "", &"D4".repeat(32), &"d4".repeat(33)] {
+            let mut request = joint_request(&ids, &["*"]);
+            request.inputs.insert(bad.to_string(), Vec::new());
+            assert!(matches!(
+                request.validate_shape(),
+                Err(Error::ConvertPayoffFeeViolation)
+            ));
+            let mut request = joint_request(&ids, &["*"]);
+            request.outputs.insert(bad.to_string(), Vec::new());
+            assert!(matches!(
+                request.validate_shape(),
+                Err(Error::ConvertPayoffFeeViolation)
+            ));
+        }
+    }
+
+    #[test]
+    fn joint_convert_rejects_duplicate_map_keys() {
+        let ids = format!(r#"["{}","{}"]"#, "a1".repeat(32), "b2".repeat(32));
+        let inputs =
+            format!(r#"{{"condition_ids":{ids},"inputs":{{"*":[],"*":[]}},"outputs":{{}}}}"#);
+        let outputs =
+            format!(r#"{{"condition_ids":{ids},"inputs":{{}},"outputs":{{"*":[],"*":[]}}}}"#);
+        assert!(serde_json::from_str::<CtfJointConvertRequest>(&inputs).is_err());
+        assert!(serde_json::from_str::<CtfJointConvertRequest>(&outputs).is_err());
+        let valid = format!(r#"{{"condition_ids":{ids},"inputs":{{"*":[]}},"outputs":{{}}}}"#);
+        assert!(serde_json::from_str::<CtfJointConvertRequest>(&valid).is_ok());
     }
 }
