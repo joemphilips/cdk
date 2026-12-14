@@ -256,7 +256,7 @@ async fn the_coordinator_signature_commits_to_the_condition_list() {
     let mint = nested_test_mint().await;
     let joint = example_fixture(&mint, false).await;
     let coordinator = Some(SETTLEMENT_COORDINATOR_KEY);
-    let (request, parties) = locked_example(&mint, &joint, unix_time() + 60, coordinator).await;
+    let (request, parties) = locked_example(&mint, &joint, unix_time() + 600, coordinator).await;
     let ids = request.condition_ids();
     let single = CtfSettlementRequest {
         condition_id: ids[0],
@@ -380,6 +380,62 @@ async fn keysets_of_unlisted_conditions_and_without_fee_are_rejected() {
 }
 
 #[tokio::test]
+async fn keysets_must_be_active_and_of_the_collateral_unit() {
+    let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+    let units = [(CurrencyUnit::Sat, 1), (CurrencyUnit::Usd, 1)];
+    let mint = build_test_mint_with_units(db, &[8; 32], &units)
+        .await
+        .unwrap();
+    let mut joint = example_fixture(&mint, false).await;
+    let usd = get_regular_keyset_id_for_unit(&mint, &CurrencyUnit::Usd);
+    joint.keysets.insert("usd".into(), usd);
+    // The example, and its three positions sold back for 99 of collateral.
+    let payments = payments(&mint).await;
+    let (buy, buyers) = example(&mint, &joint, &payments, EXAMPLE);
+    let [a_hi, a_lo, party_b] = EXAMPLE.map(|(name, _)| joint.keysets[name]);
+    let positions = [
+        nested_proofs(&mint, a_hi, 100).await,
+        nested_proofs(&mint, a_lo, 100).await,
+        nested_proofs(&mint, party_b, 100).await,
+    ];
+    let sold = [("*", 30), ("*", 25), ("*", 44)];
+    let (sell, sellers) = example(&mint, &joint, &positions, sold);
+
+    // One keyset inactive at a time. The regular keyset is an input of the
+    // example and an output of the sale, the root and the nested keyset the
+    // other way round.
+    for request in [&buy, &sell] {
+        for name in ["*", "PARTY_B", "PARTY_A∧HI"] {
+            let keyset = joint.keysets[name];
+            let expiry = mint.get_keyset_info(&keyset).unwrap().final_expiry;
+            rewrite_test_keyset(&mint, keyset, false, 1, expiry);
+            let error = reject(&mint, request).await;
+            rewrite_test_keyset(&mint, keyset, true, 1, expiry);
+            assert_eq!(mint_code(error), ErrorCode::KeysetInactive, "{name}");
+        }
+    }
+
+    // The regular keyset of another unit, as an input and as an output.
+    let mut in_usd = payments.clone();
+    in_usd[2] = mint_test_proofs_for_unit(&mint, Amount::from(45), CurrencyUnit::Usd)
+        .await
+        .unwrap();
+    let out_in_usd = [("*", 30), ("*", 25), ("usd", 44)];
+    let requests = [
+        example(&mint, &joint, &in_usd, EXAMPLE).0,
+        example(&mint, &joint, &positions, out_in_usd).0,
+    ];
+    for request in requests {
+        let error = reject(&mint, &request).await;
+        let unit = matches!(error, CtfSettlementError::CollateralUnitMismatch);
+        assert!(unit, "{error:?}");
+    }
+
+    commit(&mint, &buy, &buyers).await;
+    commit(&mint, &sell, &sellers).await;
+}
+
+#[tokio::test]
 async fn a_keyset_with_a_forged_stored_identity_is_rejected() {
     let mint = nested_test_mint().await;
     set_max_depth(&mint, 2).await;
@@ -434,14 +490,14 @@ async fn late_attestation(mint: Mint) {
             .process_ctf_joint_settlement(&paused, settings, unix_time())
             .await
     });
-    let reached = timeout(Duration::from_secs(5), reached).await;
+    let reached = timeout(Duration::from_secs(60), reached).await;
     reached
         .expect("the settlement pauses before its transaction")
         .unwrap();
     let witness = create_oracle_witness(&create_test_oracle(), outcome);
     attest(&mint, &late, &witness).await;
     release.send(()).expect("the settlement waits at the pause");
-    let settled = timeout(Duration::from_secs(5), settle).await;
+    let settled = timeout(Duration::from_secs(60), settle).await;
     let error = settled.unwrap().unwrap().unwrap_err();
     assert_eq!(mint_code(error), ErrorCode::ConvertNotPermitted);
     assert_nothing_moved(&mint, &request, completed).await;

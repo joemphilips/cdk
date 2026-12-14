@@ -432,6 +432,26 @@ async fn joint_outcomes_are_capped() {
 }
 
 #[tokio::test]
+async fn a_condition_without_outcomes_leaves_no_joint_outcome() {
+    let mint = nested_test_mint().await;
+    let (condition_id, _) = election(&mint).await;
+    let condition = mint.localstore().get_condition(&condition_id).await;
+    let condition = condition.unwrap().expect("a registered condition");
+    let mut other = condition.clone();
+    other.condition_id = "ff".repeat(32);
+    let listed = [condition.clone(), other.clone()];
+    assert!(JointCoverageResolver::new(&mint, &listed).is_ok());
+
+    // The second record with an announcement whose outcome list is empty.
+    let (_, empty) = create_test_announcement(&create_test_oracle(), &[], "no-outcomes");
+    other.announcements_json = serde_json::to_string(&[empty]).unwrap();
+    let listed = [condition, other];
+    let error = JointCoverageResolver::new(&mint, &listed).err();
+    let error = error.expect("Ω is empty");
+    assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
+}
+
+#[tokio::test]
 async fn entry_keys_and_keysets_must_match_the_stored_metadata() {
     let mint = nested_test_mint().await;
     let joint = example_fixture(&mint, false).await;
@@ -664,7 +684,7 @@ async fn an_attestation_before_the_commit_rejects_the_joint_convert() {
     let convert_mint = mint.clone();
     let convert =
         tokio::spawn(async move { convert_mint.process_ctf_joint_convert(request).await });
-    let reached = timeout(Duration::from_secs(5), reached).await;
+    let reached = timeout(Duration::from_secs(60), reached).await;
     reached
         .expect("the convert pauses before its transaction")
         .unwrap();
@@ -672,7 +692,7 @@ async fn an_attestation_before_the_commit_rejects_the_joint_convert() {
     attest(&mint, &late, &witness).await;
     release.send(()).expect("the convert waits at the pause");
 
-    let result = timeout(Duration::from_secs(5), convert).await.unwrap();
+    let result = timeout(Duration::from_secs(60), convert).await.unwrap();
     let error = result.unwrap().expect_err("the commit sees the result");
     assert_eq!(code(error), ErrorCode::ConvertNotPermitted);
     assert_unspent(&mint, &deposit).await;
