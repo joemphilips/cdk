@@ -4,6 +4,7 @@ mod cutoff_rejection_tests;
 mod fixed_anchor_tests;
 mod liabilities_tests;
 mod merge_settlement_tests;
+mod nested_creation_tests;
 mod nested_tests;
 
 use std::collections::{HashMap, HashSet};

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cdk_common::database::DynMintTransaction;
 use cdk_common::mint::StoredCondition;
 use cdk_common::nuts::nut_ctf::{
     canonical_outcome_collection, compute_condition_id, compute_condition_id_numeric,
@@ -13,8 +14,9 @@ use cdk_common::nuts::nut_ctf::{
     RegisterConditionResponse, MAX_ANNOUNCEMENTS, MAX_ANNOUNCEMENT_HEX_LENGTH, MAX_OUTCOMES,
     MAX_OUTCOME_COLLECTIONS, MAX_TAGS_JSON_LENGTH,
 };
-use cdk_common::nuts::{BlindSignature, BlindedMessage};
+use cdk_common::nuts::{BlindSignature, BlindedMessage, Id};
 use cdk_common::CurrencyUnit;
+use cdk_signatory::signatory::PreparedConditionalKeySet;
 use tracing::instrument;
 
 use super::Mint;
@@ -47,41 +49,39 @@ struct RegistrationFeeVerification {
     change: Vec<BlindSignature>,
 }
 
-impl Mint {
-    /// Register a new condition (POST /v1/conditions)
-    ///
-    /// Registers the condition and creates any requested outcome-collection keysets.
-    #[instrument(skip_all)]
-    pub async fn register_condition(
-        &self,
-        request: RegisterConditionRequest,
-    ) -> Result<RegisterConditionResponse, Error> {
-        // Nested keyset creation (a non-zero parent_collection_id) is not
-        // supported yet. Reject it before any state is read or fee is taken.
-        if request.nested_parent_collection_id()?.is_some() {
-            return Err(Error::InvalidParentCollectionOrDepth);
-        }
+/// The condition of a registration request: its outcomes and its ID.
+struct RequestedCondition {
+    outcomes: Vec<String>,
+    condition_id_bytes: [u8; 32],
+    condition_id: String,
+    is_numeric: bool,
+}
 
-        // 0. Input size validation
+/// The nested keysets of a request with a `parent_collection_id`, read and
+/// prepared before its transaction (NUT-CTF-split-merge).
+pub(crate) struct NestedKeysetPlan {
+    condition_id: String,
+    /// Every condition of the new collections, in ascending order.
+    condition_ids: Vec<String>,
+    /// The keyset of each requested collection, existing or new.
+    keysets: HashMap<String, Id>,
+    /// The keysets to create, with their nested collection ID and components.
+    new_keysets: Vec<(PreparedConditionalKeySet, String, Vec<NestedComponent>)>,
+    fee: Option<RegistrationFeeVerification>,
+}
+
+impl Mint {
+    /// Validate and parse the announcements of a request and compute its
+    /// condition ID (NUT-CTF registration steps 1 and 2).
+    fn requested_condition(
+        &self,
+        request: &RegisterConditionRequest,
+    ) -> Result<RequestedCondition, Error> {
         if request.announcements.is_empty() || request.announcements.len() > MAX_ANNOUNCEMENTS {
             return Err(Error::Custom(format!(
                 "Number of announcements must be between 1 and {}",
                 MAX_ANNOUNCEMENTS
             )));
-        }
-        let tags_json = serde_json::to_string(&request.tags)?;
-        if tags_json.len() > MAX_TAGS_JSON_LENGTH {
-            return Err(Error::Custom(format!(
-                "Tags JSON exceeds maximum length of {}",
-                MAX_TAGS_JSON_LENGTH
-            )));
-        }
-        for tag in &request.tags {
-            if tag.is_empty() {
-                return Err(Error::Custom(
-                    "Each tag must contain at least one element".to_string(),
-                ));
-            }
         }
         for ann_hex in &request.announcements {
             if ann_hex.len() > MAX_ANNOUNCEMENT_HEX_LENGTH {
@@ -171,15 +171,16 @@ impl Mint {
             let cid = compute_condition_id(&oracle_pubkeys, &event_id, outcome_count);
             (outcomes, outcome_count, cid)
         };
-        let condition_id = to_hex(&condition_id_bytes);
-        let default_keyset_creation = self.default_keyset_creation_policy().await?;
-        let requested_collections = self.requested_outcome_collections(
-            &outcomes,
-            &request,
+        Ok(RequestedCondition {
+            outcomes,
+            condition_id_bytes,
+            condition_id: to_hex(&condition_id_bytes),
             is_numeric,
-            &default_keyset_creation,
-        )?;
-        let collateral_unit = request
+        })
+    }
+
+    fn collateral_unit(request: &RegisterConditionRequest) -> Result<Option<CurrencyUnit>, Error> {
+        request
             .collateral
             .as_deref()
             .map(CurrencyUnit::from_str)
@@ -189,7 +190,75 @@ impl Mint {
                     "Invalid collateral unit: {}",
                     request.collateral.as_deref().unwrap_or_default()
                 ))
-            })?;
+            })
+    }
+
+    /// Whether a stored condition has the parameters of a request, its tags
+    /// aside. condition_id binds to the *sorted* oracle pubkeys, so two
+    /// requests with the same announcement set in different submission orders
+    /// produce the same condition_id: compare the announcements as a multiset.
+    fn same_condition_parameters(
+        existing: &StoredCondition,
+        request: &RegisterConditionRequest,
+        collateral_unit: &Option<CurrencyUnit>,
+    ) -> Result<bool, Error> {
+        let mut existing_announcements: Vec<String> =
+            serde_json::from_str(&existing.announcements_json)?;
+        existing_announcements.sort();
+        let mut request_announcements = request.announcements.clone();
+        request_announcements.sort();
+        Ok(existing.threshold == request.threshold
+            && existing.condition_type == request.condition_type
+            && existing_announcements == request_announcements
+            && existing.lo_bound == request.lo_bound
+            && existing.hi_bound == request.hi_bound
+            && existing.precision == request.precision
+            && existing.collateral == *collateral_unit)
+    }
+
+    /// Register a new condition (POST /v1/conditions)
+    ///
+    /// Registers the condition and creates any requested outcome-collection
+    /// keysets. A non-zero `parent_collection_id` creates nested keysets of a
+    /// registered condition instead (NUT-CTF-split-merge).
+    #[instrument(skip_all)]
+    pub async fn register_condition(
+        &self,
+        request: RegisterConditionRequest,
+    ) -> Result<RegisterConditionResponse, Error> {
+        if let Some(parent) = request.nested_parent_collection_id()? {
+            return self.register_nested_keysets(&request, parent).await;
+        }
+
+        // 0. Input size validation
+        let tags_json = serde_json::to_string(&request.tags)?;
+        if tags_json.len() > MAX_TAGS_JSON_LENGTH {
+            return Err(Error::Custom(format!(
+                "Tags JSON exceeds maximum length of {}",
+                MAX_TAGS_JSON_LENGTH
+            )));
+        }
+        for tag in &request.tags {
+            if tag.is_empty() {
+                return Err(Error::Custom(
+                    "Each tag must contain at least one element".to_string(),
+                ));
+            }
+        }
+        let RequestedCondition {
+            outcomes,
+            condition_id_bytes,
+            condition_id,
+            is_numeric,
+        } = self.requested_condition(&request)?;
+        let default_keyset_creation = self.default_keyset_creation_policy().await?;
+        let requested_collections = self.requested_outcome_collections(
+            &outcomes,
+            &request,
+            is_numeric,
+            &default_keyset_creation,
+        )?;
+        let collateral_unit = Self::collateral_unit(&request)?;
         let required_fee = self
             .required_registration_fee(
                 requested_collections.len(),
@@ -199,28 +268,15 @@ impl Mint {
 
         // 4. Check for existing condition (idempotency or conflict)
         if let Some(existing) = self.localstore.get_condition(&condition_id).await? {
-            // Validate parameters match for true idempotency. condition_id binds to
-            // the *sorted* oracle pubkeys, so two requests with the same announcement
-            // set in different submission orders produce the same condition_id —
-            // compare announcement and tag arrays as multisets, not in submission order.
-            let mut existing_announcements: Vec<String> =
-                serde_json::from_str(&existing.announcements_json)?;
+            // Validate parameters match for true idempotency. Tags are compared
+            // as a multiset, as the announcements are.
             let mut existing_tags: Vec<Vec<String>> =
                 serde_json::from_str(&existing.tags_json).unwrap_or_default();
-            existing_announcements.sort();
             existing_tags.sort();
-            let mut request_announcements = request.announcements.clone();
             let mut request_tags = request.tags.clone();
-            request_announcements.sort();
             request_tags.sort();
-            if existing.threshold != request.threshold
-                || existing_tags != request_tags
-                || existing.condition_type != request.condition_type
-                || existing_announcements != request_announcements
-                || existing.lo_bound != request.lo_bound
-                || existing.hi_bound != request.hi_bound
-                || existing.precision != request.precision
-                || existing.collateral != collateral_unit
+            if existing_tags != request_tags
+                || !Self::same_condition_parameters(&existing, &request, &collateral_unit)?
             {
                 return Err(Error::ConditionAlreadyExists);
             }
@@ -315,54 +371,9 @@ impl Mint {
         let mut tx = self.localstore.begin_transaction().await?;
         tx.acquire_conditional_keyset_write_lock().await?;
         if let Some(fee_verification) = &fee_verification {
-            let operation = cdk_common::mint::Operation::new(
-                uuid::Uuid::new_v4(),
-                cdk_common::mint::OperationKind::Swap,
-                cdk_common::Amount::ZERO,
-                fee_verification.amount.clone().into(),
-                fee_verification.amount.clone().into(),
-                None,
-                None,
-            );
-            let mut fee_records = match tx
-                .add_proofs(fee_verification.proofs.clone(), None, &operation)
-                .await
-            {
-                Ok(records) => records,
-                Err(err) => {
-                    tx.rollback().await?;
-                    return Err(err.into());
-                }
-            };
-            if let Err(err) = crate::Mint::update_proofs_state(
-                &mut tx,
-                &mut fee_records,
-                cdk_common::State::Spent,
-            )
-            .await
-            {
+            if let Err(err) = Self::persist_registration_fee(&mut tx, fee_verification).await {
                 tx.rollback().await?;
                 return Err(err);
-            }
-            if !fee_verification.change_messages.is_empty() {
-                if let Err(err) = tx
-                    .add_blinded_messages(None, &fee_verification.change_messages, &operation)
-                    .await
-                {
-                    tx.rollback().await?;
-                    return Err(err.into());
-                }
-                if let Err(err) = tx
-                    .add_blind_signatures(
-                        &fee_verification.change_blinded_secrets,
-                        &fee_verification.change,
-                        None,
-                    )
-                    .await
-                {
-                    tx.rollback().await?;
-                    return Err(err.into());
-                }
             }
         }
         if let Err(err) = tx.add_condition(stored).await {
@@ -388,6 +399,32 @@ impl Mint {
         })
     }
 
+    /// Spend the registration fee proofs and store the change signatures in
+    /// `tx`. The caller rolls the transaction back on an error.
+    async fn persist_registration_fee(
+        tx: &mut DynMintTransaction,
+        fee: &RegistrationFeeVerification,
+    ) -> Result<(), Error> {
+        let operation = cdk_common::mint::Operation::new(
+            uuid::Uuid::new_v4(),
+            cdk_common::mint::OperationKind::Swap,
+            cdk_common::Amount::ZERO,
+            fee.amount.clone().into(),
+            fee.amount.clone().into(),
+            None,
+            None,
+        );
+        let mut fee_records = tx.add_proofs(fee.proofs.clone(), None, &operation).await?;
+        Self::update_proofs_state(tx, &mut fee_records, cdk_common::State::Spent).await?;
+        if !fee.change_messages.is_empty() {
+            tx.add_blinded_messages(None, &fee.change_messages, &operation)
+                .await?;
+            tx.add_blind_signatures(&fee.change_blinded_secrets, &fee.change, None)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn refresh_registered_keysets(&self) -> Result<(), Error> {
         // No database transaction remains open while the signatory reloads.
         let _store = self.keyset_store_lock.lock().await;
@@ -403,6 +440,18 @@ impl Mint {
         num_keysets: usize,
         collateral_unit: &CurrencyUnit,
     ) -> Result<u64, Error> {
+        self.registration_fee(num_keysets, collateral_unit, true)
+            .await
+    }
+
+    /// `registration_fee_per_keyset` times `num_keysets`, plus
+    /// `registration_fee_base` when `with_base` (a new condition).
+    async fn registration_fee(
+        &self,
+        num_keysets: usize,
+        collateral_unit: &CurrencyUnit,
+        with_base: bool,
+    ) -> Result<u64, Error> {
         let settings = self.mint_info().await?.nuts.nut_ctf.unwrap_or_default();
         let fee_setting = settings
             .registration_fees
@@ -413,6 +462,9 @@ impl Mint {
             .registration_fee_per_keyset
             .checked_mul(num_keysets as u64)
             .ok_or(Error::AmountOverflow)?;
+        if !with_base {
+            return Ok(per_keyset);
+        }
         fee_setting
             .registration_fee_base
             .checked_add(per_keyset)
@@ -566,25 +618,7 @@ impl Mint {
             (false, Some(collections)) => collections.clone(),
             (false, None) => self.default_outcome_collections(outcomes, default_keyset_creation)?,
         };
-
-        if raw.len() > MAX_OUTCOME_COLLECTIONS {
-            return Err(Error::Custom(format!(
-                "Outcome collections exceed maximum of {}",
-                MAX_OUTCOME_COLLECTIONS
-            )));
-        }
-
-        let mut canonical = Vec::with_capacity(raw.len());
-        let mut seen = HashSet::with_capacity(raw.len());
-        for key in raw {
-            let members = parse_outcome_collection(&key);
-            let collection =
-                canonical_outcome_collection(outcomes, &members).map_err(Error::from)?;
-            if !seen.insert(collection.clone()) {
-                return Err(Error::OverlappingOutcomeCollections);
-            }
-            canonical.push(collection);
-        }
+        let canonical = Self::canonical_outcome_collections(outcomes, &raw)?;
 
         if is_numeric {
             let expected: HashSet<String> =
@@ -597,6 +631,33 @@ impl Mint {
             }
         }
 
+        Ok(canonical)
+    }
+
+    /// Canonicalize requested collections of a condition with `outcomes`:
+    /// at most `MAX_OUTCOME_COLLECTIONS`, each canonical, none twice.
+    fn canonical_outcome_collections(
+        outcomes: &[String],
+        raw: &[String],
+    ) -> Result<Vec<String>, Error> {
+        if raw.len() > MAX_OUTCOME_COLLECTIONS {
+            return Err(Error::Custom(format!(
+                "Outcome collections exceed maximum of {}",
+                MAX_OUTCOME_COLLECTIONS
+            )));
+        }
+
+        let mut canonical = Vec::with_capacity(raw.len());
+        let mut seen = HashSet::with_capacity(raw.len());
+        for key in raw {
+            let members = parse_outcome_collection(key);
+            let collection =
+                canonical_outcome_collection(outcomes, &members).map_err(Error::from)?;
+            if !seen.insert(collection.clone()) {
+                return Err(Error::OverlappingOutcomeCollections);
+            }
+            canonical.push(collection);
+        }
         Ok(canonical)
     }
 
@@ -760,8 +821,6 @@ impl Mint {
 
     /// Largest collection depth that this mint supports, and the largest
     /// number of conditions in a joint convert (`max_depth`, default 1).
-    // The allowance goes when nested creation and joint convert call it.
-    #[allow(dead_code)]
     pub(crate) async fn ctf_max_depth(&self) -> Result<usize, Error> {
         let settings = self.mint_info().await?.nuts.nut_ctf_split_merge;
         Ok(settings.map_or(1, |settings| usize::from(settings.max_depth())))
@@ -792,22 +851,12 @@ impl Mint {
     /// fee is taken: the caller stores the keyset with
     /// `add_nested_conditional_keyset` under the conditional keyset write lock
     /// and then calls `refresh_registered_keysets`.
-    // Nested keyset creation calls it; until then only the tests do.
-    #[cfg_attr(not(all(test, feature = "test-utils")), allow(dead_code))]
     pub(crate) async fn prepare_nested_keyset(
         &self,
         unit: CurrencyUnit,
         components: Vec<NestedComponent>,
-    ) -> Result<(cdk_signatory::signatory::PreparedConditionalKeySet, String), Error> {
-        let component_ids = components
-            .iter()
-            .map(|component| {
-                from_hex(&component.outcome_collection_id)?
-                    .try_into()
-                    .map_err(|_| Error::InvalidParentCollectionOrDepth)
-            })
-            .collect::<Result<Vec<[u8; 32]>, Error>>()?;
-        let nested_collection_id = to_hex(&compute_nested_collection_id(&component_ids)?);
+    ) -> Result<(PreparedConditionalKeySet, String), Error> {
+        let nested_collection_id = nested_collection_id(&components)?;
         let (amounts, input_fee_ppk) = self.conditional_keyset_terms(&unit)?;
         let prepared = self
             .signatory
@@ -821,6 +870,270 @@ impl Mint {
             })
             .await?;
         Ok((prepared, nested_collection_id))
+    }
+
+    /// Create nested keysets (NUT-CTF-split-merge, Nested Keyset Creation).
+    /// When a keyset to create appears under the lock, the request runs once
+    /// more from step 1 and then finds that keyset.
+    async fn register_nested_keysets(
+        &self,
+        request: &RegisterConditionRequest,
+        parent: [u8; 32],
+    ) -> Result<RegisterConditionResponse, Error> {
+        // With the default max_depth of 1, reject before any state is read.
+        let max_depth = self.ctf_max_depth().await?;
+        if max_depth < 2 {
+            return Err(Error::InvalidParentCollectionOrDepth);
+        }
+        for _ in 0..2 {
+            let plan = self.plan_nested_keysets(request, parent, max_depth).await?;
+            if let Some(response) = self.create_nested_keysets(plan).await? {
+                return Ok(response);
+            }
+        }
+        Err(Error::Custom(
+            "Nested keysets changed during the request".to_string(),
+        ))
+    }
+
+    /// Steps 1 to 5 of nested keyset creation up to the transaction: every
+    /// check, the fee and the preparation of the new keysets.
+    pub(crate) async fn plan_nested_keysets(
+        &self,
+        request: &RegisterConditionRequest,
+        parent: [u8; 32],
+        max_depth: usize,
+    ) -> Result<NestedKeysetPlan, Error> {
+        // Step 1: the condition is registered with the same parameters.
+        let condition = self.requested_condition(request)?;
+        let stored = self
+            .localstore
+            .get_condition(&condition.condition_id)
+            .await?
+            .ok_or(Error::ConditionNotFound)?;
+        if !Self::same_condition_parameters(&stored, request, &Self::collateral_unit(request)?)? {
+            return Err(Error::ConditionAlreadyExists);
+        }
+
+        // Step 2: the parent collection.
+        let parent = self
+            .localstore
+            .get_conditional_keyset_by_collection_id(&to_hex(&parent))
+            .await?
+            .ok_or(Error::InvalidParentCollectionOrDepth)?;
+        if parent
+            .components
+            .iter()
+            .any(|component| component.condition_id == condition.condition_id)
+            || stored.collateral.as_ref() != Some(&parent.unit)
+            || parent.depth >= max_depth
+        {
+            return Err(Error::InvalidParentCollectionOrDepth);
+        }
+        let unit = parent.unit;
+
+        let collections = match &request.outcome_collections {
+            Some(raw) => Self::canonical_outcome_collections(&condition.outcomes, raw)?,
+            None => {
+                let mut roots = self
+                    .localstore
+                    .get_conditional_keysets_for_condition(&condition.condition_id)
+                    .await?
+                    .into_keys()
+                    .collect::<Vec<_>>();
+                roots.sort();
+                roots
+            }
+        };
+
+        // Step 3: every collection without one component has a keyset.
+        let mut keysets = HashMap::new();
+        let mut missing = Vec::new();
+        for collection in collections {
+            let root_id = compute_outcome_collection_id(
+                &[0u8; 32],
+                &condition.condition_id_bytes,
+                &collection,
+            )?;
+            let mut components = parent.components.clone();
+            components.push(NestedComponent {
+                condition_id: condition.condition_id.clone(),
+                outcome_collection: collection.clone(),
+                outcome_collection_id: to_hex(&root_id),
+            });
+            components.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
+            for removed in 0..components.len() {
+                let mut rest = components.clone();
+                rest.remove(removed);
+                self.keyset_of_components(&unit, &rest)
+                    .await?
+                    .ok_or(Error::UnknownKeySet)?;
+            }
+            match self.keyset_of_components(&unit, &components).await? {
+                Some(keyset_id) => {
+                    keysets.insert(collection, keyset_id);
+                }
+                None => missing.push((collection, components)),
+            }
+        }
+
+        // Step 4: no condition of the new collections has a result.
+        let mut condition_ids = parent
+            .components
+            .iter()
+            .map(|component| component.condition_id.clone())
+            .chain([condition.condition_id.clone()])
+            .collect::<Vec<_>>();
+        condition_ids.sort();
+        for condition_id in &condition_ids {
+            let attestation_status = match condition_id == &condition.condition_id {
+                true => stored.attestation_status.clone(),
+                false => {
+                    self.localstore
+                        .get_condition(condition_id)
+                        .await?
+                        .ok_or(Error::ConditionNotFound)?
+                        .attestation_status
+                }
+            };
+            if attestation_status != STATUS_PENDING {
+                return Err(Error::ConvertNotPermitted);
+            }
+        }
+
+        // Step 5: the per-keyset fee for each keyset to create, no base fee.
+        let required_fee = self.registration_fee(missing.len(), &unit, false).await?;
+        let fee = match required_fee {
+            0 => None,
+            _ => Some(
+                self.verify_registration_fee(
+                    request.fee.as_ref(),
+                    request.outputs.as_deref(),
+                    &unit.to_string(),
+                    required_fee,
+                )
+                .await?,
+            ),
+        };
+        let mut new_keysets = Vec::with_capacity(missing.len());
+        for (collection, components) in missing {
+            let (prepared, nested_collection_id) = self
+                .prepare_nested_keyset(unit.clone(), components.clone())
+                .await?;
+            keysets.insert(collection, prepared.info.id);
+            new_keysets.push((prepared, nested_collection_id, components));
+        }
+        Ok(NestedKeysetPlan {
+            condition_id: condition.condition_id,
+            condition_ids,
+            keysets,
+            new_keysets,
+            fee,
+        })
+    }
+
+    /// The active keyset of exactly `components` with `unit`: a root keyset
+    /// for one component. A keyset of their collection ID with other
+    /// components or another unit is an error (12001).
+    async fn keyset_of_components(
+        &self,
+        unit: &CurrencyUnit,
+        components: &[NestedComponent],
+    ) -> Result<Option<Id>, Error> {
+        let collection_id = match components {
+            [root] => root.outcome_collection_id.clone(),
+            _ => nested_collection_id(components)?,
+        };
+        match self
+            .localstore
+            .get_conditional_keyset_by_collection_id(&collection_id)
+            .await?
+        {
+            None => Ok(None),
+            Some(keyset) if &keyset.unit == unit && keyset.components == components => {
+                Ok(Some(keyset.keyset_id))
+            }
+            Some(_) => Err(Error::UnknownKeySet),
+        }
+    }
+
+    /// Store the planned keysets and spend the fee in one transaction.
+    /// `None` when a keyset to create appeared before the lock: nothing is
+    /// stored or charged, and the caller runs the request again.
+    pub(crate) async fn create_nested_keysets(
+        &self,
+        plan: NestedKeysetPlan,
+    ) -> Result<Option<RegisterConditionResponse>, Error> {
+        if !plan.new_keysets.is_empty() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let mut tx = self.localstore.begin_transaction().await?;
+            match Self::store_nested_keysets(&mut tx, &plan, now).await {
+                Ok(true) => tx.commit().await?,
+                Ok(false) => {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
+            }
+        }
+        // As for a repeated registration, load keysets that another instance
+        // may have stored.
+        self.refresh_registered_keysets().await?;
+        Ok(Some(RegisterConditionResponse {
+            condition_id: plan.condition_id,
+            keysets: plan.keysets,
+            change: plan
+                .fee
+                .and_then(|fee| (!fee.change.is_empty()).then_some(fee.change)),
+        }))
+    }
+
+    /// The writes of nested keyset creation. Lock order: the keyset write
+    /// lock, then each condition row in ascending condition ID order, as a
+    /// convert, settlement or attestation locks its one condition row.
+    async fn store_nested_keysets(
+        tx: &mut DynMintTransaction,
+        plan: &NestedKeysetPlan,
+        now: u64,
+    ) -> Result<bool, Error> {
+        tx.acquire_conditional_keyset_write_lock().await?;
+        for (_, nested_collection_id, _) in &plan.new_keysets {
+            if tx
+                .get_conditional_keyset_by_collection_id(nested_collection_id)
+                .await?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        for condition_id in &plan.condition_ids {
+            let condition = tx
+                .get_condition_for_update(condition_id)
+                .await?
+                .ok_or(Error::ConditionNotFound)?;
+            if condition.attestation_status != STATUS_PENDING {
+                return Err(Error::ConvertNotPermitted);
+            }
+        }
+        if let Some(fee) = &plan.fee {
+            Self::persist_registration_fee(tx, fee).await?;
+        }
+        for (prepared, nested_collection_id, components) in &plan.new_keysets {
+            tx.add_nested_conditional_keyset(
+                prepared.info.clone(),
+                nested_collection_id,
+                components,
+                now,
+            )
+            .await?;
+        }
+        Ok(true)
     }
 
     /// Read the first bounded page of conditions.
@@ -1034,6 +1347,19 @@ impl Mint {
             next_cursor,
         })
     }
+}
+
+/// The nested collection ID of `components`, from their root collection IDs.
+fn nested_collection_id(components: &[NestedComponent]) -> Result<String, Error> {
+    let component_ids = components
+        .iter()
+        .map(|component| {
+            from_hex(&component.outcome_collection_id)?
+                .try_into()
+                .map_err(|_| Error::InvalidParentCollectionOrDepth)
+        })
+        .collect::<Result<Vec<[u8; 32]>, Error>>()?;
+    Ok(to_hex(&compute_nested_collection_id(&component_ids)?))
 }
 
 #[cfg(test)]
