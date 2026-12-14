@@ -695,9 +695,11 @@ mod tests {
 
     const SEED: u64 = 0xc7f0_5eed;
 
+    /// `base` times `CTF_PROPERTY_CASES`, which counts as at least one.
     fn cases(base: usize) -> usize {
         let factor = std::env::var("CTF_PROPERTY_CASES").ok();
-        base * factor.and_then(|factor| factor.parse().ok()).unwrap_or(1)
+        let factor = factor.and_then(|factor| factor.parse::<usize>().ok());
+        base * factor.unwrap_or(1).max(1)
     }
 
     /// The index of a joint outcome: the sum of `a_i` times the product of

@@ -27,7 +27,8 @@ use crate::{Amount, SECP256K1};
 
 // --- Harness and generators ---
 
-/// Check `property` on `cases` inputs (times `CTF_PROPERTY_CASES`) from `draw`.
+/// Check `property` on `cases` inputs (times `CTF_PROPERTY_CASES`, at least
+/// one) from `draw`.
 #[allow(clippy::use_debug)]
 pub(crate) fn check<T: Debug>(
     seed: u64,
@@ -38,7 +39,8 @@ pub(crate) fn check<T: Debug>(
     let factor = std::env::var("CTF_PROPERTY_CASES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(1);
     for case in 0..cases * factor {
         let mut rng = StdRng::seed_from_u64((seed << 32) | case);
         let input = draw(&mut rng);
@@ -394,6 +396,19 @@ fn draw_ratio(rng: &mut StdRng) -> (u64, u64) {
     (numerator, denominator)
 }
 
+/// A ratio of one, or `(d - k, d)` with `k <= 3` and `d >= 2^32`, or rarely
+/// any ratio: a long product of these is seldom zero.
+fn draw_ratio_near_one(rng: &mut StdRng) -> (u64, u64) {
+    match rng.gen_range(0..64) {
+        0 => draw_ratio(rng),
+        1..=31 => (1, 1),
+        _ => {
+            let denominator = rng.gen_range(1u64 << 32..=u64::MAX);
+            (denominator - rng.gen_range(0..=3), denominator)
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PayoutCase {
     amount: u64,
@@ -408,12 +423,21 @@ fn nested_payout_is_the_floor_of_amount_times_the_product_of_ratios() {
         21,
         3000,
         |rng| {
-            let count = match rng.gen_range(0..6) {
-                0 => 0,
-                1 => 8,
-                _ => rng.gen_range(1..=8),
+            // About one case in ten has 9 to 255 ratios, most of them near one.
+            let ratios: Vec<(u64, u64)> = match rng.gen_range(0..10) {
+                0 => {
+                    let count = rng.gen_range(9..=255);
+                    (0..count).map(|_| draw_ratio_near_one(rng)).collect()
+                }
+                _ => {
+                    let count = match rng.gen_range(0..6) {
+                        0 => 0,
+                        1 => 8,
+                        _ => rng.gen_range(1..=8),
+                    };
+                    (0..count).map(|_| draw_ratio(rng)).collect()
+                }
             };
-            let ratios = (0..count).map(|_| draw_ratio(rng)).collect::<Vec<_>>();
             let mut shuffled = ratios.clone();
             shuffled.shuffle(rng);
             PayoutCase {
