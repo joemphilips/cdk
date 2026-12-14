@@ -196,7 +196,19 @@ fn signature(mut request: CtfSettlementRequest) -> Option<Signature> {
 
 #[tokio::test]
 async fn three_buyers_of_the_example_pay_collateral_and_merge_back() {
-    let mint = nested_test_mint().await;
+    example_round_trip(nested_test_mint().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database in PG_DB_URL"]
+async fn test_postgres_joint_settlement_commits_and_respects_the_cutoff() {
+    let units = [(CurrencyUnit::Sat, 1)];
+    example_round_trip(postgres_test_mint("joint_settlement", 54, &units).await).await;
+    late_attestation(postgres_test_mint("joint_settlement", 54, &units).await).await;
+}
+
+/// The example of NUT-CTF-settle on `mint`, and the same positions sold back.
+async fn example_round_trip(mint: Mint) {
     let joint = example_fixture(&mint, false).await;
     let (request, parties) = example(&mint, &joint, &payments(&mint).await, EXAMPLE);
     let (_, issued) = commit(&mint, &request, &parties).await;
@@ -398,7 +410,12 @@ async fn a_keyset_with_a_forged_stored_identity_is_rejected() {
 
 #[tokio::test]
 async fn an_attestation_of_any_listed_condition_rejects_the_settlement() {
-    let mint = nested_test_mint().await;
+    late_attestation(nested_test_mint().await).await;
+}
+
+/// A result that `mint` records between the preparation and the commit of a
+/// joint settlement, and a request after it.
+async fn late_attestation(mint: Mint) {
     let joint = example_fixture(&mint, false).await;
     let (request, parties) = example(&mint, &joint, &payments(&mint).await, EXAMPLE);
     commit(&mint, &request, &parties).await;
