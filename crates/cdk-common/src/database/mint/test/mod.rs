@@ -481,6 +481,8 @@ macro_rules! mint_db_conditional_test {
             conditional_keyset_epoch_transaction,
             get_conditional_keysets_multiple,
             get_conditional_keyset_infos_preserve_rotated_rows,
+            nested_conditional_keyset_round_trip,
+            nested_conditional_keyset_rejects_invalid_components,
             get_conditional_keysets_since_includes_boundary,
             conditional_keyset_condition_filter_is_scoped_before_pagination,
             ctf_settlement_replay_round_trip,

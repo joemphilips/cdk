@@ -44,6 +44,61 @@ mod test {
     #[cfg(feature = "conditional-tokens")]
     cdk_common::mint_db_conditional_test!(provide_db);
 
+    /// A root keyset row written before the nested keyset migration reads as
+    /// depth 1 with one component after it.
+    #[cfg(feature = "conditional-tokens")]
+    #[tokio::test]
+    async fn nested_keyset_migration_keeps_root_rows() {
+        let path =
+            std::env::temp_dir().join(format!("cdk-nested-migration-{}.db", uuid::Uuid::new_v4()));
+        drop(MintSqliteDatabase::new(path.clone()).await.unwrap());
+        let (condition_id, collection_id) = ("5d".repeat(32), "6d".repeat(32));
+        {
+            let pool = Pool::<SqliteConnectionManager>::new(Config::from(path.clone()));
+            let conn = pool.get().await.unwrap();
+            query(&format!(
+                r#"
+                DROP TABLE conditional_keyset_component;
+                ALTER TABLE conditional_keyset DROP COLUMN depth;
+                DELETE FROM migrations WHERE name LIKE '%add_nested_conditional_keysets%';
+                INSERT INTO conditions (condition_id, announcements_json, created_at)
+                    VALUES ('{condition_id}', '["deadbeef"]', 1);
+                INSERT INTO conditional_keyset (id, unit, active, valid_from, derivation_path,
+                    amounts, condition_id, outcome_collection, outcome_collection_id, created_at)
+                    VALUES ('001711afb1de20e1', 'sat', 1, 0, 'm/0''/0''/0''', '[1,2]',
+                    '{condition_id}', 'YES', '{collection_id}', 1);
+                "#
+            ))
+            .unwrap()
+            .batch(&*conn)
+            .await
+            .unwrap();
+        }
+        let db = MintSqliteDatabase::new(path.clone()).await.unwrap();
+        let keyset_id = Id::from_str("001711afb1de20e1").unwrap();
+        let root = db
+            .get_conditional_keyset_by_collection_id(&collection_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((root.keyset_id, root.depth), (keyset_id, 1));
+        assert_eq!(
+            db.get_conditional_keyset_components(&keyset_id)
+                .await
+                .unwrap(),
+            Some(root.components)
+        );
+        assert_eq!(
+            db.get_conditional_keysets_for_condition(&condition_id)
+                .await
+                .unwrap()
+                .get("YES"),
+            Some(&keyset_id)
+        );
+        drop(db);
+        let _ = remove_file(path);
+    }
+
     #[cfg(feature = "conditional-tokens")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn condition_lock_serializes_attestation_across_connections() {

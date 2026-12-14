@@ -8,13 +8,15 @@ use cashu::quote_id::QuoteId;
 use cashu::Amount;
 
 use super::{DbTransactionFinalizer, Error};
-#[cfg(feature = "conditional-tokens")]
-use crate::mint::StoredCondition;
 use crate::mint::{
     self, MeltQuote, MintKeySetInfo, MintQuote as MintMintQuote, Operation, ProofsWithState,
 };
 #[cfg(feature = "conditional-tokens")]
+use crate::mint::{StoredCondition, StoredConditionalKeyset};
+#[cfg(feature = "conditional-tokens")]
 use crate::nuts::nut_ctf::settlement::{CanonicalHash, CtfSettlementResponse, OutputConflictState};
+#[cfg(feature = "conditional-tokens")]
+use crate::nuts::nut_ctf::NestedComponent;
 use crate::nuts::{
     BlindSignature, BlindedMessage, CurrencyUnit, Id, MeltQuoteState, PaymentMethod, Proof, Proofs,
     PublicKey, State,
@@ -803,6 +805,19 @@ pub trait ConditionsTransaction {
         keyset_info: MintKeySetInfo,
         created_at: u64,
     ) -> Result<(), Self::Err>;
+
+    /// Add a nested conditional keyset and its components in the current
+    /// transaction. The row takes `nested_collection_id` as its
+    /// `outcome_collection_id` and the first component as its condition and
+    /// outcome collection. Rejects fewer than two components, components not in
+    /// strictly ascending condition ID order, and unregistered conditions.
+    async fn add_nested_conditional_keyset(
+        &mut self,
+        keyset_info: MintKeySetInfo,
+        nested_collection_id: &str,
+        components: &[NestedComponent],
+        created_at: u64,
+    ) -> Result<(), Self::Err>;
 }
 
 /// Conditions Database trait (NUT-CTF)
@@ -919,6 +934,20 @@ pub trait ConditionsDatabase {
         &self,
         keyset_id: &Id,
     ) -> Result<Option<(String, String, String)>, Self::Err>;
+
+    /// Get the components of a conditional keyset in ascending condition ID
+    /// order: one for a root keyset, `None` for a keyset that is not conditional.
+    async fn get_conditional_keyset_components(
+        &self,
+        keyset_id: &Id,
+    ) -> Result<Option<Vec<NestedComponent>>, Self::Err>;
+
+    /// Get the active conditional keyset, root or nested, of an outcome
+    /// collection ID.
+    async fn get_conditional_keyset_by_collection_id(
+        &self,
+        outcome_collection_id: &str,
+    ) -> Result<Option<StoredConditionalKeyset>, Self::Err>;
 }
 
 /// Durable terminal outcomes for multi-party CTF settlement.
@@ -1123,8 +1152,8 @@ pub type DynMintTransaction = Box<dyn Transaction<Error> + Send + Sync>;
 #[cfg(all(test, feature = "conditional-tokens"))]
 mod condition_filter_capability_tests {
     use super::{ConditionsDatabase, Error};
-    use crate::mint::{MintKeySetInfo, StoredCondition};
-    use crate::nuts::nut_ctf::ConditionalKeySetInfo;
+    use crate::mint::{MintKeySetInfo, StoredCondition, StoredConditionalKeyset};
+    use crate::nuts::nut_ctf::{ConditionalKeySetInfo, NestedComponent};
     use crate::nuts::Id;
     use std::collections::HashMap;
 
@@ -1216,6 +1245,20 @@ mod condition_filter_capability_tests {
             &self,
             _: &Id,
         ) -> Result<Option<(String, String, String)>, Self::Err> {
+            unreachable!()
+        }
+
+        async fn get_conditional_keyset_components(
+            &self,
+            _: &Id,
+        ) -> Result<Option<Vec<NestedComponent>>, Self::Err> {
+            unreachable!()
+        }
+
+        async fn get_conditional_keyset_by_collection_id(
+            &self,
+            _: &str,
+        ) -> Result<Option<StoredConditionalKeyset>, Self::Err> {
             unreachable!()
         }
     }

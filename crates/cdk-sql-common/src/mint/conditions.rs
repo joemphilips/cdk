@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use cdk_common::database::mint::{ConditionsDatabase, ConditionsTransaction};
 use cdk_common::database::{Error, MintDatabase};
-use cdk_common::mint::{MintKeySetInfo, StoredCondition};
-use cdk_common::nuts::nut_ctf::ConditionalKeySetInfo;
+use cdk_common::mint::{MintKeySetInfo, StoredCondition, StoredConditionalKeyset};
+use cdk_common::nuts::nut_ctf::{ConditionalKeySetInfo, NestedComponent};
 use cdk_common::nuts::{CurrencyUnit, Id};
 
 use super::{SQLMintDatabase, SQLTransaction};
 use crate::database::DatabaseExecutor;
 use crate::pool::DatabasePool;
 use crate::stmt::{query, Column};
-use crate::{column_as_string, unpack_into};
+use crate::{column_as_number, column_as_string, unpack_into};
 
 pub(super) fn checked_sql_integer(value: u64) -> Result<i64, Error> {
     i64::try_from(value)
@@ -98,6 +98,51 @@ fn sql_row_to_keyset_mapping(row: Vec<Column>) -> Result<(String, Id), Error> {
         .map_err(|e| Error::Internal(format!("Invalid keyset id: {e}")))?;
 
     Ok((oc, kid))
+}
+
+fn sql_row_to_nested_component(row: Vec<Column>) -> Result<NestedComponent, Error> {
+    unpack_into!(let (condition_id, outcome_collection, outcome_collection_id) = row);
+    Ok(NestedComponent {
+        condition_id: column_as_string!(&condition_id),
+        outcome_collection: column_as_string!(&outcome_collection),
+        outcome_collection_id: column_as_string!(&outcome_collection_id),
+    })
+}
+
+/// Components of a keyset row: the row itself at depth 1, otherwise its
+/// component rows, which must number `depth`.
+async fn read_keyset_components<EX>(
+    executor: &EX,
+    keyset_id: &str,
+    depth: usize,
+    root: NestedComponent,
+) -> Result<Vec<NestedComponent>, Error>
+where
+    EX: DatabaseExecutor,
+{
+    if depth == 1 {
+        return Ok(vec![root]);
+    }
+    let components = query(
+        r#"
+        SELECT condition_id, outcome_collection, outcome_collection_id
+        FROM conditional_keyset_component
+        WHERE keyset_id = :keyset_id
+        ORDER BY ordinal ASC
+        "#,
+    )?
+    .bind("keyset_id", keyset_id.to_string())
+    .fetch_all(executor)
+    .await?
+    .into_iter()
+    .map(sql_row_to_nested_component)
+    .collect::<Result<Vec<_>, _>>()?;
+    if depth < 2 || components.len() != depth {
+        return Err(Error::Internal(
+            "Conditional keyset depth does not match its components".to_string(),
+        ));
+    }
+    Ok(components)
 }
 
 /// Columns selected by every `conditional_keyset` read path. The first 10
@@ -264,6 +309,7 @@ async fn insert_conditional_keyset<EX>(
     executor: &EX,
     keyset_info: MintKeySetInfo,
     created_at: u64,
+    depth: usize,
 ) -> Result<(), Error>
 where
     EX: crate::database::DatabaseExecutor,
@@ -276,11 +322,11 @@ where
         INSERT INTO conditional_keyset (
             id, unit, active, valid_from, valid_to, derivation_path,
             derivation_path_index, amounts, input_fee_ppk, issuer_version,
-            condition_id, outcome_collection, outcome_collection_id, created_at
+            condition_id, outcome_collection, outcome_collection_id, created_at, depth
         ) VALUES (
             :id, :unit, :active, :valid_from, :valid_to, :derivation_path,
             :derivation_path_index, :amounts, :input_fee_ppk, :issuer_version,
-            :condition_id, :outcome_collection, :outcome_collection_id, :created_at
+            :condition_id, :outcome_collection, :outcome_collection_id, :created_at, :depth
         )
         ON CONFLICT(id) DO UPDATE SET
             unit = excluded.unit,
@@ -317,6 +363,7 @@ where
     .bind("outcome_collection", outcome_collection)
     .bind("outcome_collection_id", outcome_collection_id)
     .bind("created_at", checked_sql_integer(created_at)?)
+    .bind("depth", checked_sql_integer(depth as u64)?)
     .execute(executor)
     .await?;
 
@@ -328,7 +375,8 @@ where
     RM: DatabasePool + 'static,
 {
     /// Read keysets with an inclusive registration filter and optional strict seek.
-    /// Internal key reload passes no limit or seek to keep the complete read.
+    /// Internal key reload passes no limit or seek and reads nested keysets too;
+    /// discovery passes `roots_only`.
     pub(crate) async fn query_conditional_keysets(
         &self,
         since: Option<u64>,
@@ -336,6 +384,7 @@ where
         active: Option<bool>,
         condition_id: Option<&str>,
         after: Option<&(u64, String)>,
+        roots_only: bool,
     ) -> Result<Vec<(MintKeySetInfo, u64)>, Error> {
         let conn = self
             .pool
@@ -358,6 +407,10 @@ where
 
         if condition_id.is_some() {
             sql.push_str(" AND condition_id = :condition_id");
+        }
+
+        if roots_only {
+            sql.push_str(" AND depth = 1");
         }
 
         if after.is_some() {
@@ -565,6 +618,7 @@ where
             FROM conditional_keyset
             WHERE condition_id = :condition_id
               AND active = :active
+              AND depth = 1
             ORDER BY outcome_collection ASC
             "#,
         )?
@@ -598,7 +652,7 @@ where
             .map(|index| format!(":condition_{index}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("SELECT condition_id, outcome_collection, id FROM conditional_keyset WHERE active = :active AND condition_id IN ({placeholders}) ORDER BY condition_id ASC, outcome_collection ASC");
+        let sql = format!("SELECT condition_id, outcome_collection, id FROM conditional_keyset WHERE active = :active AND depth = 1 AND condition_id IN ({placeholders}) ORDER BY condition_id ASC, outcome_collection ASC");
         let mut stmt = query(&sql)?.bind("active", true);
         for (index, id) in condition_ids.iter().enumerate() {
             stmt = stmt.bind(format!("condition_{index}"), id.clone());
@@ -632,7 +686,7 @@ where
             .map_err(|e| Error::Database(Box::new(e)))?;
         let sql = format!(
             "SELECT {} FROM conditional_keyset \
-             WHERE condition_id = :condition_id \
+             WHERE condition_id = :condition_id AND depth = 1 \
              ORDER BY created_at ASC, id ASC",
             CONDITIONAL_KEYSET_COLUMNS
         );
@@ -664,7 +718,7 @@ where
         after: Option<&(u64, String)>,
     ) -> Result<Vec<ConditionalKeySetInfo>, Self::Err> {
         let rows = self
-            .query_conditional_keysets(since, limit, active, None, after)
+            .query_conditional_keysets(since, limit, active, None, after, true)
             .await?;
         rows.into_iter()
             .map(|(info, created_at)| {
@@ -682,7 +736,7 @@ where
         after: Option<&(u64, String)>,
     ) -> Result<Vec<ConditionalKeySetInfo>, Self::Err> {
         let rows = self
-            .query_conditional_keysets(since, limit, active, condition_id, after)
+            .query_conditional_keysets(since, limit, active, condition_id, after, true)
             .await?;
         rows.into_iter()
             .map(|(info, created_at)| {
@@ -725,6 +779,79 @@ where
             }
             None => Ok(None),
         }
+    }
+
+    async fn get_conditional_keyset_components(
+        &self,
+        keyset_id: &Id,
+    ) -> Result<Option<Vec<NestedComponent>>, Self::Err> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let Some(mut row) = query(
+            r#"
+            SELECT depth, condition_id, outcome_collection, outcome_collection_id
+            FROM conditional_keyset
+            WHERE id = :id
+            "#,
+        )?
+        .bind("id", keyset_id.to_string())
+        .fetch_one(&*conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let depth = row.remove(0);
+        let root = sql_row_to_nested_component(row)?;
+        let depth: usize = column_as_number!(depth);
+        read_keyset_components(&*conn, &keyset_id.to_string(), depth, root)
+            .await
+            .map(Some)
+    }
+
+    async fn get_conditional_keyset_by_collection_id(
+        &self,
+        outcome_collection_id: &str,
+    ) -> Result<Option<StoredConditionalKeyset>, Self::Err> {
+        let conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| Error::Database(Box::new(e)))?;
+        let Some(mut row) = query(
+            r#"
+            SELECT id, unit, depth, condition_id, outcome_collection, outcome_collection_id
+            FROM conditional_keyset
+            WHERE outcome_collection_id = :outcome_collection_id
+              AND active = :active
+            "#,
+        )?
+        .bind("outcome_collection_id", outcome_collection_id.to_string())
+        .bind("active", true)
+        .fetch_one(&*conn)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let root = sql_row_to_nested_component(row.split_off(3))?;
+        unpack_into!(let (id, unit, depth) = row);
+        let id = column_as_string!(&id);
+        let keyset_id: Id = id
+            .parse()
+            .map_err(|e| Error::Internal(format!("Invalid keyset id: {e}")))?;
+        let unit = column_as_string!(&unit)
+            .parse::<CurrencyUnit>()
+            .map_err(|_| Error::Internal("Invalid conditional keyset unit".to_string()))?;
+        let depth: usize = column_as_number!(depth);
+        let components = read_keyset_components(&*conn, &id, depth, root).await?;
+        Ok(Some(StoredConditionalKeyset {
+            keyset_id,
+            unit,
+            depth,
+            components,
+        }))
     }
 }
 
@@ -798,7 +925,70 @@ where
         created_at: u64,
     ) -> Result<(), Self::Err> {
         self.lock_keysets().await?;
-        insert_conditional_keyset(&self.inner, keyset_info, created_at).await?;
+        insert_conditional_keyset(&self.inner, keyset_info, created_at, 1).await?;
+        self.bump_keyset_epoch().await
+    }
+
+    async fn add_nested_conditional_keyset(
+        &mut self,
+        mut keyset_info: MintKeySetInfo,
+        nested_collection_id: &str,
+        components: &[NestedComponent],
+        created_at: u64,
+    ) -> Result<(), Self::Err> {
+        let [first, _, ..] = components else {
+            return Err(Error::Internal(
+                "A nested conditional keyset needs at least two components".to_string(),
+            ));
+        };
+        if components
+            .windows(2)
+            .any(|pair| pair[0].condition_id >= pair[1].condition_id)
+        {
+            return Err(Error::Internal(
+                "Nested keyset components must have strictly ascending condition IDs".to_string(),
+            ));
+        }
+        self.lock_keysets().await?;
+        for component in components {
+            let registered =
+                query("SELECT condition_id FROM conditions WHERE condition_id = :condition_id")?
+                    .bind("condition_id", component.condition_id.clone())
+                    .pluck(&self.inner)
+                    .await?
+                    .is_some();
+            if !registered {
+                return Err(Error::Internal(
+                    "Nested keyset component condition is not registered".to_string(),
+                ));
+            }
+        }
+        let keyset_id = keyset_info.id.to_string();
+        keyset_info.condition_id = Some(first.condition_id.clone());
+        keyset_info.outcome_collection = Some(first.outcome_collection.clone());
+        keyset_info.outcome_collection_id = Some(nested_collection_id.to_string());
+        insert_conditional_keyset(&self.inner, keyset_info, created_at, components.len()).await?;
+        for (ordinal, component) in components.iter().enumerate() {
+            query(
+                r#"
+                INSERT INTO conditional_keyset_component (
+                    keyset_id, ordinal, condition_id, outcome_collection, outcome_collection_id
+                ) VALUES (
+                    :keyset_id, :ordinal, :condition_id, :outcome_collection, :outcome_collection_id
+                )
+                "#,
+            )?
+            .bind("keyset_id", keyset_id.clone())
+            .bind("ordinal", checked_sql_integer(ordinal as u64)?)
+            .bind("condition_id", component.condition_id.clone())
+            .bind("outcome_collection", component.outcome_collection.clone())
+            .bind(
+                "outcome_collection_id",
+                component.outcome_collection_id.clone(),
+            )
+            .execute(&self.inner)
+            .await?;
+        }
         self.bump_keyset_epoch().await
     }
 }

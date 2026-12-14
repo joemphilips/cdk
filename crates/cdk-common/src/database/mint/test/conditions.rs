@@ -9,11 +9,12 @@ use crate::database::mint::{
     ConditionsDatabase, CtfSettlementReplay, CtfSettlementReplayDatabase, Database, Error,
     KeysDatabase, KeysetCondition, KeysetTotals, OutputConflictRecord,
 };
-use crate::mint::{MintKeySetInfo, Operation, StoredCondition};
+use crate::mint::{MintKeySetInfo, Operation, StoredCondition, StoredConditionalKeyset};
 use crate::nuts::nut_ctf::settlement::{CanonicalHash, CtfSettlementResponse, OutputConflictState};
 use crate::nuts::nut_ctf::test_helpers::{
     create_numeric_oracle_witness, create_oracle_witness, create_test_oracle,
 };
+use crate::nuts::nut_ctf::NestedComponent;
 use crate::nuts::{BlindSignature, BlindedMessage, Proof, SecretKey, State};
 use crate::secret::Secret;
 use crate::Amount;
@@ -1135,4 +1136,201 @@ where
         .unwrap();
     assert_eq!(db.keysets_epoch().await.unwrap(), committed + 1);
     assert!(!db.get_all_conditional_mint_keyset_infos().await.unwrap()[0].active);
+}
+
+fn test_component(condition_id: &str, outcome_collection_id: &str) -> NestedComponent {
+    NestedComponent {
+        condition_id: condition_id.to_string(),
+        outcome_collection: "YES".to_string(),
+        outcome_collection_id: outcome_collection_id.to_string(),
+    }
+}
+
+/// Register two conditions with one root keyset each and return their
+/// components in ascending condition ID order.
+async fn add_two_root_keysets<DB>(db: &DB) -> [NestedComponent; 2]
+where
+    DB: Database<Error> + ConditionsDatabase<Err = Error> + KeysDatabase<Err = Error> + Sync,
+{
+    let components = [
+        test_component(&"5a".repeat(32), &"6a".repeat(32)),
+        test_component(&"5b".repeat(32), &"6b".repeat(32)),
+    ];
+    for (component, id) in components
+        .iter()
+        .zip(["001711afb1de20e1", "001711afb1de20e2"])
+    {
+        db.add_condition(test_condition(&component.condition_id))
+            .await
+            .unwrap();
+        let info = test_conditional_keyset_info(
+            Id::from_str(id).unwrap(),
+            &component.condition_id,
+            &component.outcome_collection,
+            &component.outcome_collection_id,
+        );
+        <DB as KeysDatabase>::add_conditional_keyset(db, info, 1_000)
+            .await
+            .unwrap();
+    }
+    components
+}
+
+/// A nested keyset has its components, is found by its collection ID, keeps
+/// its legacy triple, and stays out of every per-condition root view.
+pub async fn nested_conditional_keyset_round_trip<DB>(db: DB)
+where
+    DB: Database<Error> + ConditionsDatabase<Err = Error> + KeysDatabase<Err = Error> + Sync,
+{
+    let components = add_two_root_keysets(&db).await;
+    let root_id = Id::from_str("001711afb1de20e1").unwrap();
+    let nested_id = Id::from_str("001711afb1de20e3").unwrap();
+    let nested_collection_id = "7a".repeat(32);
+    let info = test_conditional_keyset_info(nested_id, "ignored", "ignored", "ignored");
+    let mut tx = Database::begin_transaction(&db).await.unwrap();
+    tx.add_nested_conditional_keyset(info, &nested_collection_id, &components, 2_000)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        db.get_conditional_keyset_components(&nested_id)
+            .await
+            .unwrap(),
+        Some(components.to_vec())
+    );
+    assert_eq!(
+        db.get_conditional_keyset_components(&root_id)
+            .await
+            .unwrap(),
+        Some(vec![components[0].clone()])
+    );
+    let regular_id = Id::from_str("001711afb1de20e4").unwrap();
+    let mut regular = test_conditional_keyset_info(regular_id, "", "", "");
+    regular.condition_id = None;
+    regular.outcome_collection = None;
+    regular.outcome_collection_id = None;
+    let mut keys = KeysDatabase::begin_transaction(&db).await.unwrap();
+    keys.add_keyset_info(regular).await.unwrap();
+    keys.commit().await.unwrap();
+    assert_eq!(
+        db.get_conditional_keyset_components(&regular_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    assert_eq!(
+        db.get_conditional_keyset_by_collection_id(&nested_collection_id)
+            .await
+            .unwrap(),
+        Some(StoredConditionalKeyset {
+            keyset_id: nested_id,
+            unit: CurrencyUnit::Sat,
+            depth: 2,
+            components: components.to_vec(),
+        })
+    );
+    let root = db
+        .get_conditional_keyset_by_collection_id(&components[0].outcome_collection_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (root.keyset_id, root.depth, root.components),
+        (root_id, 1, vec![components[0].clone()])
+    );
+    assert!(db
+        .get_conditional_keyset_by_collection_id(&"7f".repeat(32))
+        .await
+        .unwrap()
+        .is_none());
+
+    for component in &components {
+        let map = db
+            .get_conditional_keysets_for_condition(&component.condition_id)
+            .await
+            .unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(!map.values().any(|id| *id == nested_id));
+        let infos = db
+            .get_conditional_keyset_infos_for_condition(&component.condition_id)
+            .await
+            .unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_ne!(infos[0].id, nested_id);
+        let listed = db
+            .get_conditional_keyset_infos_page_with_condition(
+                None,
+                None,
+                None,
+                Some(&component.condition_id),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_ne!(listed[0].id, nested_id);
+    }
+    let condition_ids = components
+        .iter()
+        .map(|component| component.condition_id.clone())
+        .collect::<Vec<_>>();
+    let maps = db
+        .get_conditional_keysets_for_conditions(&condition_ids)
+        .await
+        .unwrap();
+    assert!(maps
+        .values()
+        .all(|map| map.len() == 1 && !map.values().any(|id| *id == nested_id)));
+    let listed = db
+        .get_all_conditional_keyset_infos(None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(!listed.iter().any(|keyset| keyset.id == nested_id));
+
+    assert_eq!(
+        db.get_condition_for_keyset(&nested_id).await.unwrap(),
+        Some((
+            components[0].condition_id.clone(),
+            components[0].outcome_collection.clone(),
+            nested_collection_id,
+        ))
+    );
+    assert!(db
+        .get_all_conditional_mint_keyset_infos()
+        .await
+        .unwrap()
+        .iter()
+        .any(|keyset| keyset.id == nested_id));
+}
+
+/// Nested keyset insertion rejects invalid component lists.
+pub async fn nested_conditional_keyset_rejects_invalid_components<DB>(db: DB)
+where
+    DB: Database<Error> + ConditionsDatabase<Err = Error> + KeysDatabase<Err = Error> + Sync,
+{
+    let [first, second] = add_two_root_keysets(&db).await;
+    let nested_id = Id::from_str("001711afb1de20e3").unwrap();
+    let unregistered = test_component(&"5c".repeat(32), &"6c".repeat(32));
+    for components in [
+        vec![first.clone()],
+        vec![second.clone(), first.clone()],
+        vec![first.clone(), first.clone()],
+        vec![first.clone(), second.clone(), unregistered],
+    ] {
+        let info = test_conditional_keyset_info(nested_id, "", "", "");
+        let mut tx = Database::begin_transaction(&db).await.unwrap();
+        let result = tx
+            .add_nested_conditional_keyset(info, &"7a".repeat(32), &components, 2_000)
+            .await;
+        tx.rollback().await.unwrap();
+        assert!(result.is_err(), "accepted {} components", components.len());
+    }
+    assert!(db
+        .get_conditional_keyset_components(&nested_id)
+        .await
+        .unwrap()
+        .is_none());
 }
