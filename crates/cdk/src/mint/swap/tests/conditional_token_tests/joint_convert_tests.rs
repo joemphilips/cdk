@@ -449,16 +449,20 @@ async fn a_condition_without_outcomes_leaves_no_joint_outcome() {
     let condition = condition.unwrap().expect("a registered condition");
     let mut other = condition.clone();
     other.condition_id = "ff".repeat(32);
-    let listed = [condition.clone(), other.clone()];
+    let listed = [condition, other];
     assert!(JointCoverageResolver::new(&mint, &listed).is_ok());
 
-    // The second record with an announcement whose outcome list is empty.
+    // An announcement whose outcome list is empty, in the first record and
+    // in the second.
     let (_, empty) = create_test_announcement(&create_test_oracle(), &[], "no-outcomes");
-    other.announcements_json = serde_json::to_string(&[empty]).unwrap();
-    let listed = [condition, other];
-    let error = JointCoverageResolver::new(&mint, &listed).err();
-    let error = error.expect("Ω is empty");
-    assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
+    let empty = serde_json::to_string(&[empty]).unwrap();
+    for position in [0, 1] {
+        let mut listed = listed.clone();
+        listed[position].announcements_json = empty.clone();
+        let error = JointCoverageResolver::new(&mint, &listed).err();
+        let error = error.expect("Ω is empty");
+        assert_eq!(code(error), ErrorCode::ConvertPayoffFeeViolation);
+    }
 }
 
 #[tokio::test]

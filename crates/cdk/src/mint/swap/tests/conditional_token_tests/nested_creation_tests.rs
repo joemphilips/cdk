@@ -446,30 +446,69 @@ async fn nested_creation_refuses_a_stored_keyset_that_is_not_of_its_collection()
         .unwrap_err();
     assert_eq!(code(error), ErrorCode::KeysetNotFound);
 
-    // The keyset ID of A∧C is derived for the two X collections and stored
-    // under their collection ID. Its rows name the two Y collections.
-    let mut ac = vec![x[0].clone(), x[2].clone()];
-    ac.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
-    let mut rows = vec![y[0].clone(), y[2].clone()];
-    rows.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
-    let (prepared, ac_id) = mint
-        .prepare_nested_keyset(CurrencyUnit::Sat, ac)
-        .await
-        .unwrap();
-    let mut tx = mint.localstore().begin_transaction().await.unwrap();
-    tx.acquire_conditional_keyset_write_lock().await.unwrap();
-    tx.add_nested_conditional_keyset(prepared.info, &ac_id, &rows, unix_time())
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    mint.refresh_registered_keysets().await.unwrap();
-    let error = create(&requests[0], &x[2].outcome_collection_id)
-        .await
-        .unwrap_err();
-    assert_eq!(code(error), ErrorCode::KeysetNotFound);
+    // A keyset of C and one other condition: its ID is derived for their X
+    // collections and it is stored under their collection ID. One of its rows
+    // names a Y collection: the first row for A, the second row for B.
+    for (other, changed) in [(0, 0), (1, 1)] {
+        let mut pairs = [(&x[other], &y[other]), (&x[2], &y[2])];
+        pairs.sort_by(|a, b| a.0.condition_id.cmp(&b.0.condition_id));
+        let derived = vec![pairs[0].0.clone(), pairs[1].0.clone()];
+        let mut rows = derived.clone();
+        rows[changed] = pairs[changed].1.clone();
+        let (prepared, id) = mint
+            .prepare_nested_keyset(CurrencyUnit::Sat, derived)
+            .await
+            .unwrap();
+        let mut tx = mint.localstore().begin_transaction().await.unwrap();
+        tx.acquire_conditional_keyset_write_lock().await.unwrap();
+        tx.add_nested_conditional_keyset(prepared.info, &id, &rows, unix_time())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        mint.refresh_registered_keysets().await.unwrap();
+        let error = create(&requests[other], &x[2].outcome_collection_id)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), ErrorCode::KeysetNotFound);
+    }
 
-    // The refused requests create no keyset: only the two stored ones are new.
-    assert_eq!(count_keysets().await, keysets_before + 2);
+    // The refused requests create no keyset: only the three stored ones are new.
+    assert_eq!(count_keysets().await, keysets_before + 3);
+}
+
+/// A request with a parent collection names at most 256 outcome collections.
+#[tokio::test]
+async fn nested_creation_takes_at_most_the_maximum_number_of_collections() {
+    let mint = nested_test_mint().await;
+    set_max_depth(&mint, 2).await;
+    let names: Vec<String> = (0..23).map(|n| format!("O{n:02}")).collect();
+    let outcomes: Vec<&str> = names.iter().map(String::as_str).collect();
+    let wide = enum_request(&outcomes, "nested-wide");
+    register(&mint, &wide).await;
+    let (_, roots) = register(&mint, &enum_request(&["X", "Y"], "nested-parent")).await;
+    let parent = collection_id(&mint, &roots["X"]).await;
+    // The 253 pairs of the 23 outcomes, then four single outcomes.
+    let mut collections = Vec::new();
+    for (first, a) in names.iter().enumerate() {
+        for b in &names[first + 1..] {
+            collections.push(format!("{a}|{b}"));
+        }
+    }
+    collections.extend(names[..4].iter().cloned());
+    let request = |count: usize| {
+        let mut request = nested(&wide, &parent, None);
+        request.outcome_collections = Some(collections[..count].to_vec());
+        request
+    };
+
+    let error = mint.register_condition(request(257)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Custom(message) if message.contains("exceed maximum")),
+        "{error:?}"
+    );
+    // 256 collections pass the limit. The first of them has no root keyset.
+    let error = mint.register_condition(request(256)).await.unwrap_err();
+    assert_eq!(code(error), ErrorCode::KeysetNotFound);
 }
 
 #[tokio::test]
