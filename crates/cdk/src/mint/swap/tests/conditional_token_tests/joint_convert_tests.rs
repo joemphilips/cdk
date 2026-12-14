@@ -15,6 +15,7 @@ use super::nested_tests::{
 };
 use super::*;
 use crate::mint::ctf_conservation::{JointCoverageResolver, MAX_JOINT_OUTCOMES};
+use crate::mint::swap::atomic::{execute_atomic_ctf_convert, reject_atomic_ctf_settlement};
 
 /// The two-level split of 100 of the table "Joint Examples".
 const SPLIT: [(&str, u64); 3] = [("PARTY_A∧HI", 99), ("PARTY_A∧LO", 99), ("PARTY_B", 99)];
@@ -336,6 +337,15 @@ async fn malformed_condition_lists_and_keys_are_rejected_before_any_lookup() {
         let error = rejection(&mint, request(condition_ids, key)).await;
         assert_eq!(error, ErrorCode::ConvertPayoffFeeViolation);
     }
+    // A request needs inputs and outputs.
+    let mut no_inputs = request(vec![low.clone(), high.clone()], "*");
+    no_inputs.inputs.clear();
+    let error = mint.process_ctf_joint_convert(no_inputs).await.unwrap_err();
+    assert_eq!(code(error), ErrorCode::TransactionUnbalanced);
+    let mut no_outputs = request(vec![low.clone(), high.clone()], "*");
+    no_outputs.outputs.clear();
+    let error = rejection(&mint, no_outputs).await;
+    assert_eq!(error, ErrorCode::TransactionUnbalanced);
     let error = rejection(&mint, request(vec![low.clone(), middle, high.clone()], "*")).await;
     assert_eq!(error, ErrorCode::InvalidParentCollectionOrDepth);
     let error = rejection(&mint, request(vec![low, high], "*")).await;
@@ -696,6 +706,48 @@ async fn an_attestation_before_the_commit_rejects_the_joint_convert() {
     let error = result.unwrap().expect_err("the commit sees the result");
     assert_eq!(code(error), ErrorCode::ConvertNotPermitted);
     assert_unspent(&mint, &deposit).await;
+}
+
+/// A convert and a settlement take their condition locks in one order. A
+/// condition list that is empty or does not ascend strictly is an internal
+/// error: nothing is spent and nothing is recorded.
+#[tokio::test]
+async fn condition_locks_need_a_strictly_ascending_condition_list() {
+    let mint = nested_test_mint().await;
+    let joint = example_fixture(&mint, false).await;
+    let [first, second] = [0, 1].map(|n| joint.condition_ids[n].clone());
+    let deposit = regular_proofs(&mint, 2).await;
+    let output = create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(1)).0;
+    let now = unix_time();
+    let digest = |n: u8| CanonicalHash::from_bytes([n; 32]);
+
+    let lists = [
+        vec![],
+        vec![second.clone(), first.clone()],
+        vec![first.clone(), first],
+    ];
+    for (n, list) in lists.iter().enumerate() {
+        let verification = mint.verify_inputs(&deposit).await.unwrap();
+        let convert =
+            execute_atomic_ctf_convert(&mint, list, &deposit, &output, verification).await;
+        assert!(matches!(convert, Err(Error::Internal)), "{convert:?}");
+        let rejection = reject_atomic_ctf_settlement(&mint, list, digest(n as u8), now, now);
+        let rejection = rejection.await;
+        assert!(matches!(rejection, Err(Error::Internal)), "{rejection:?}");
+        let store = mint.localstore();
+        let record = store.get_ctf_settlement_replay(digest(n as u8)).await;
+        assert_eq!(record.unwrap(), None);
+    }
+    assert_unspent(&mint, &deposit).await;
+
+    // The ascending list passes both.
+    let verification = mint.verify_inputs(&deposit).await.unwrap();
+    let ascending = &joint.condition_ids;
+    let convert = execute_atomic_ctf_convert(&mint, ascending, &deposit, &output, verification);
+    assert_eq!(convert.await.unwrap().len(), output.len());
+    let rejection = reject_atomic_ctf_settlement(&mint, ascending, digest(9), now, now);
+    let rejected = CtfSettlementReplay::RejectedAfterCutoff { cutoff: now };
+    assert_eq!(rejection.await.unwrap(), Some(rejected));
 }
 
 #[tokio::test]
