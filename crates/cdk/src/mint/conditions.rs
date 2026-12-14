@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cdk_common::mint::StoredCondition;
 use cdk_common::nuts::nut_ctf::{
     canonical_outcome_collection, compute_condition_id, compute_condition_id_numeric,
-    compute_outcome_collection_id, dlc, parse_outcome_collection, to_hex, AttestationState,
-    AttestationStatus, ConditionInfo, ConditionalKeysetsResponse, GetConditionsResponse,
-    RegisterConditionRequest, RegisterConditionResponse, MAX_ANNOUNCEMENTS,
-    MAX_ANNOUNCEMENT_HEX_LENGTH, MAX_OUTCOMES, MAX_OUTCOME_COLLECTIONS, MAX_TAGS_JSON_LENGTH,
+    compute_nested_collection_id, compute_outcome_collection_id, dlc, from_hex,
+    parse_outcome_collection, to_hex, AttestationState, AttestationStatus, ConditionInfo,
+    ConditionalKeysetsResponse, GetConditionsResponse, NestedComponent, RegisterConditionRequest,
+    RegisterConditionResponse, MAX_ANNOUNCEMENTS, MAX_ANNOUNCEMENT_HEX_LENGTH, MAX_OUTCOMES,
+    MAX_OUTCOME_COLLECTIONS, MAX_TAGS_JSON_LENGTH,
 };
 use cdk_common::nuts::{BlindSignature, BlindedMessage};
 use cdk_common::CurrencyUnit;
@@ -387,7 +388,7 @@ impl Mint {
         })
     }
 
-    async fn refresh_registered_keysets(&self) -> Result<(), Error> {
+    pub(super) async fn refresh_registered_keysets(&self) -> Result<(), Error> {
         // No database transaction remains open while the signatory reloads.
         let _store = self.keyset_store_lock.lock().await;
         let _lifecycle = self.ctf_keyset_lifecycle.write().await;
@@ -724,22 +725,8 @@ impl Mint {
         })?;
         let unit = cdk_common::CurrencyUnit::from_str(collateral)
             .map_err(|_| Error::Custom(format!("Invalid collateral unit: {}", collateral)))?;
-        let snapshot = self.keysets.load();
-        let mut eligible = snapshot.iter().filter(|keyset| {
-            keyset.unit == unit
-                && Self::is_regular_keyset(keyset)
-                && keyset.active
-                && !keyset.is_expired()
-        });
-        let input_fee_ppk = eligible.next().ok_or(Error::UnknownKeySet)?.input_fee_ppk;
-        if eligible.next().is_some() {
-            return Err(Error::Custom(format!(
-                "Multiple active regular keysets for collateral unit: {}",
-                unit
-            )));
-        }
+        let (amounts, input_fee_ppk) = self.conditional_keyset_terms(&unit)?;
         let parent_collection_id_bytes = [0u8; 32];
-        let amounts = (0..32).map(|n| 2u64.pow(n)).collect::<Vec<u64>>();
         let mut keysets = Vec::with_capacity(outcome_collections.len());
 
         for outcome_collection_string in outcome_collections {
@@ -769,6 +756,71 @@ impl Mint {
         }
 
         Ok(keysets)
+    }
+
+    /// Largest collection depth that this mint supports, and the largest
+    /// number of conditions in a joint convert (`max_depth`, default 1).
+    // The allowance goes when nested creation and joint convert call it.
+    #[allow(dead_code)]
+    pub(crate) async fn ctf_max_depth(&self) -> Result<usize, Error> {
+        let settings = self.mint_info().await?.nuts.nut_ctf_split_merge;
+        Ok(settings.map_or(1, |settings| usize::from(settings.max_depth())))
+    }
+
+    /// Denominations and input fee of a new conditional keyset of `unit`: the
+    /// fee of the one active regular keyset of that unit.
+    fn conditional_keyset_terms(&self, unit: &CurrencyUnit) -> Result<(Vec<u64>, u64), Error> {
+        let snapshot = self.keysets.load();
+        let mut eligible = snapshot.iter().filter(|keyset| {
+            &keyset.unit == unit
+                && Self::is_regular_keyset(keyset)
+                && keyset.active
+                && !keyset.is_expired()
+        });
+        let input_fee_ppk = eligible.next().ok_or(Error::UnknownKeySet)?.input_fee_ppk;
+        if eligible.next().is_some() {
+            return Err(Error::Custom(format!(
+                "Multiple active regular keysets for collateral unit: {}",
+                unit
+            )));
+        }
+        Ok(((0..32).map(|n| 2u64.pow(n)).collect(), input_fee_ppk))
+    }
+
+    /// Prepare the keyset of the nested collection of `components`, which are
+    /// in strictly ascending condition ID order. Nothing is persisted and no
+    /// fee is taken: the caller stores the keyset with
+    /// `add_nested_conditional_keyset` under the conditional keyset write lock
+    /// and then calls `refresh_registered_keysets`.
+    // Nested keyset creation calls it; until then only the tests do.
+    #[cfg_attr(not(all(test, feature = "test-utils")), allow(dead_code))]
+    pub(crate) async fn prepare_nested_keyset(
+        &self,
+        unit: CurrencyUnit,
+        components: Vec<NestedComponent>,
+    ) -> Result<(cdk_signatory::signatory::PreparedConditionalKeySet, String), Error> {
+        let component_ids = components
+            .iter()
+            .map(|component| {
+                from_hex(&component.outcome_collection_id)?
+                    .try_into()
+                    .map_err(|_| Error::InvalidParentCollectionOrDepth)
+            })
+            .collect::<Result<Vec<[u8; 32]>, Error>>()?;
+        let nested_collection_id = to_hex(&compute_nested_collection_id(&component_ids)?);
+        let (amounts, input_fee_ppk) = self.conditional_keyset_terms(&unit)?;
+        let prepared = self
+            .signatory
+            .prepare_nested_keyset(cdk_signatory::signatory::PrepareNestedKeysetArguments {
+                unit,
+                components,
+                nested_collection_id: nested_collection_id.clone(),
+                amounts,
+                input_fee_ppk,
+                final_expiry: None,
+            })
+            .await?;
+        Ok((prepared, nested_collection_id))
     }
 
     /// Read the first bounded page of conditions.

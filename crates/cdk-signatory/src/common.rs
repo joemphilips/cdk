@@ -3,10 +3,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv};
+#[cfg(feature = "conditional-tokens")]
+use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::{self, All, Secp256k1};
 use cdk_common::common::IssuerVersion;
 use cdk_common::error::Error;
 use cdk_common::mint::MintKeySetInfo;
+#[cfg(feature = "conditional-tokens")]
+use cdk_common::nuts::nut_ctf::NestedComponent;
 use cdk_common::nuts::{CurrencyUnit, MintKeySet};
 use cdk_common::util::unix_time;
 use cdk_common::{database, nut02};
@@ -140,9 +144,82 @@ pub fn create_conditional_keyset<C: secp256k1::Signing>(
     input_fee_ppk: u64,
     final_expiry: Option<u64>,
 ) -> Option<(MintKeySet, MintKeySetInfo)> {
-    let (derivation_path, first_hash_index) =
-        conditional_derivation_path(&unit, condition_id, outcome_collection_id);
+    let path = conditional_derivation_path(&unit, condition_id, outcome_collection_id);
+    Some(conditional_keyset_at(
+        secp,
+        xpriv,
+        unit,
+        path,
+        &[(condition_id, outcome_collection_id)],
+        outcome_collection_id,
+        amounts,
+        input_fee_ppk,
+        final_expiry,
+    ))
+}
 
+/// Create a new keyset for a nested collection (NUT-CTF-split-merge).
+///
+/// `components` must hold two or more root collections in strictly ascending
+/// condition ID order. The path is derived like a root keyset's, under its
+/// own domain tag, from every `(condition_id, outcome_collection_id)` pair.
+/// The returned row carries the first component's condition and outcome
+/// collection and `nested_collection_id` as its `outcome_collection_id`.
+#[cfg(feature = "conditional-tokens")]
+#[allow(clippy::too_many_arguments)]
+pub fn create_nested_keyset<C: secp256k1::Signing>(
+    secp: &secp256k1::Secp256k1<C>,
+    xpriv: Xpriv,
+    unit: CurrencyUnit,
+    components: &[NestedComponent],
+    nested_collection_id: &str,
+    amounts: &[u64],
+    input_fee_ppk: u64,
+    final_expiry: Option<u64>,
+) -> Result<(MintKeySet, MintKeySetInfo), Error> {
+    let [first, _, ..] = components else {
+        return Err(Error::InvalidParentCollectionOrDepth);
+    };
+    if components
+        .windows(2)
+        .any(|pair| pair[0].condition_id >= pair[1].condition_id)
+    {
+        return Err(Error::InvalidParentCollectionOrDepth);
+    }
+    let pairs: Vec<(&str, &str)> = components
+        .iter()
+        .map(|c| (c.condition_id.as_str(), c.outcome_collection_id.as_str()))
+        .collect();
+    let path = nested_derivation_path(&unit, &pairs);
+    let (keyset, mut info) = conditional_keyset_at(
+        secp,
+        xpriv,
+        unit,
+        path,
+        &pairs,
+        nested_collection_id,
+        amounts,
+        input_fee_ppk,
+        final_expiry,
+    );
+    info.outcome_collection = Some(first.outcome_collection.clone());
+    Ok((keyset, info))
+}
+
+/// Generate a conditional keyset at `path` with the ID of its components.
+#[cfg(feature = "conditional-tokens")]
+#[allow(clippy::too_many_arguments)]
+fn conditional_keyset_at<C: secp256k1::Signing>(
+    secp: &secp256k1::Secp256k1<C>,
+    xpriv: Xpriv,
+    unit: CurrencyUnit,
+    (derivation_path, first_hash_index): (DerivationPath, u32),
+    components: &[(&str, &str)],
+    outcome_collection_id: &str,
+    amounts: &[u64],
+    input_fee_ppk: u64,
+    final_expiry: Option<u64>,
+) -> (MintKeySet, MintKeySetInfo) {
     let mut keyset = MintKeySet::generate(
         secp,
         xpriv
@@ -157,13 +234,12 @@ pub fn create_conditional_keyset<C: secp256k1::Signing>(
 
     // Override the keyset ID with V2 conditional derivation
     let pub_keys: cdk_common::nuts::Keys = keyset.keys.clone().into();
-    keyset.id = cdk_common::nuts::Id::v2_from_data_conditional(
+    keyset.id = cdk_common::nuts::Id::v2_from_data_nested(
         &pub_keys,
         &keyset.unit,
         input_fee_ppk,
         final_expiry,
-        condition_id,
-        outcome_collection_id,
+        components,
     );
 
     let keyset_info = MintKeySetInfo {
@@ -177,11 +253,13 @@ pub fn create_conditional_keyset<C: secp256k1::Signing>(
         amounts: amounts.to_owned(),
         input_fee_ppk,
         issuer_version: None,
-        condition_id: Some(condition_id.to_string()),
+        condition_id: components
+            .first()
+            .map(|(condition_id, _)| condition_id.to_string()),
         outcome_collection: None, // Set by the caller
         outcome_collection_id: Some(outcome_collection_id.to_string()),
     };
-    Some((keyset, keyset_info))
+    (keyset, keyset_info)
 }
 
 #[cfg(feature = "conditional-tokens")]
@@ -190,18 +268,38 @@ fn conditional_derivation_path(
     condition_id: &str,
     outcome_collection_id: &str,
 ) -> (DerivationPath, u32) {
-    use bitcoin::hashes::{sha256, Hash, HashEngine};
-
     let mut engine = sha256::Hash::engine();
     engine.input(b"cdk:nut-ctf:keyset:v1");
-    let unit_name = unit.to_string();
-    engine.input(&(unit_name.len() as u64).to_be_bytes());
-    engine.input(unit_name.as_bytes());
-    engine.input(&(condition_id.len() as u64).to_be_bytes());
-    engine.input(condition_id.as_bytes());
-    engine.input(&(outcome_collection_id.len() as u64).to_be_bytes());
-    engine.input(outcome_collection_id.as_bytes());
-    let hash = sha256::Hash::from_engine(engine);
+    input_length_prefixed(&mut engine, unit.to_string().as_bytes());
+    input_length_prefixed(&mut engine, condition_id.as_bytes());
+    input_length_prefixed(&mut engine, outcome_collection_id.as_bytes());
+    derivation_path_from_hash(unit, sha256::Hash::from_engine(engine))
+}
+
+#[cfg(feature = "conditional-tokens")]
+fn nested_derivation_path(
+    unit: &CurrencyUnit,
+    components: &[(&str, &str)],
+) -> (DerivationPath, u32) {
+    let mut engine = sha256::Hash::engine();
+    engine.input(b"cdk:nut-ctf:nested-keyset:v1");
+    input_length_prefixed(&mut engine, unit.to_string().as_bytes());
+    engine.input(&(components.len() as u64).to_be_bytes());
+    for (condition_id, outcome_collection_id) in components {
+        input_length_prefixed(&mut engine, condition_id.as_bytes());
+        input_length_prefixed(&mut engine, outcome_collection_id.as_bytes());
+    }
+    derivation_path_from_hash(unit, sha256::Hash::from_engine(engine))
+}
+
+#[cfg(feature = "conditional-tokens")]
+fn input_length_prefixed(engine: &mut sha256::HashEngine, data: &[u8]) {
+    engine.input(&(data.len() as u64).to_be_bytes());
+    engine.input(data);
+}
+
+#[cfg(feature = "conditional-tokens")]
+fn derivation_path_from_hash(unit: &CurrencyUnit, hash: sha256::Hash) -> (DerivationPath, u32) {
     let hash_indices = split_hash_into_hardened_indices(hash.as_byte_array());
 
     let mut path = Vec::with_capacity(2 + hash_indices.len());
@@ -242,6 +340,7 @@ pub fn derivation_path_from_unit(unit: CurrencyUnit, index: u32) -> Option<Deriv
 mod conditional_keyset_tests {
     use bitcoin::hashes::{sha256, Hash};
     use bitcoin::Network;
+    use cdk_common::util::hex;
 
     use super::*;
 
@@ -284,6 +383,80 @@ mod conditional_keyset_tests {
 
         assert_ne!(first.1.derivation_path, second.1.derivation_path);
         assert_ne!(first.0.keys, second.0.keys);
+    }
+
+    fn component(condition: u8, collection: u8) -> NestedComponent {
+        NestedComponent {
+            condition_id: hex::encode([condition; 32]),
+            outcome_collection: "YES".to_string(),
+            outcome_collection_id: hex::encode([collection; 32]),
+        }
+    }
+
+    fn nested(components: &[NestedComponent]) -> Result<(MintKeySet, MintKeySetInfo), Error> {
+        let xpriv = Xpriv::new_master(Network::Bitcoin, &[42; 32]).expect("valid seed");
+        let nested_id = hex::encode([0xee; 32]);
+        create_nested_keyset(
+            &Secp256k1::new(),
+            xpriv,
+            CurrencyUnit::Sat,
+            components,
+            &nested_id,
+            &[1, 2, 4],
+            1,
+            None,
+        )
+    }
+
+    #[test]
+    fn nested_keyset_is_deterministic_and_bound_to_every_component() {
+        let components = [component(0xa1, 0xb1), component(0xa2, 0xb2)];
+        let (keyset, info) = nested(&components).expect("valid components");
+        let (again, again_info) = nested(&components).expect("valid components");
+        assert_eq!(keyset.keys, again.keys);
+        assert_eq!(info.id, again_info.id);
+        let pairs = components
+            .iter()
+            .map(|c| (c.condition_id.as_str(), c.outcome_collection_id.as_str()))
+            .collect::<Vec<_>>();
+        let public: cdk_common::nuts::Keys = keyset.keys.clone().into();
+        assert_eq!(
+            info.id,
+            cdk_common::nuts::Id::v2_from_data_nested(&public, &CurrencyUnit::Sat, 1, None, &pairs)
+        );
+        assert_eq!(info.condition_id, Some(components[0].condition_id.clone()));
+        assert_eq!(info.outcome_collection.as_deref(), Some("YES"));
+        assert_eq!(info.outcome_collection_id, Some(hex::encode([0xee; 32])));
+
+        let other = nested(&[component(0xa1, 0xb1), component(0xa2, 0xb3)]).expect("valid");
+        assert_ne!(other.0.keys, keyset.keys);
+        assert_ne!(other.1.id, info.id);
+        let root = create_conditional_keyset(
+            &Secp256k1::new(),
+            Xpriv::new_master(Network::Bitcoin, &[42; 32]).expect("valid seed"),
+            CurrencyUnit::Sat,
+            &components[0].condition_id,
+            &components[0].outcome_collection_id,
+            &[1, 2, 4],
+            1,
+            None,
+        )
+        .expect("sat is supported");
+        assert_ne!(root.1.derivation_path, info.derivation_path);
+    }
+
+    #[test]
+    fn nested_keyset_rejects_one_component_and_unordered_components() {
+        for components in [
+            vec![component(0xa1, 0xb1)],
+            vec![component(0xa2, 0xb2), component(0xa1, 0xb1)],
+            vec![component(0xa1, 0xb1), component(0xa1, 0xb2)],
+        ] {
+            assert!(matches!(
+                nested(&components),
+                Err(Error::InvalidParentCollectionOrDepth)
+            ));
+        }
     }
 
     fn legacy_index(condition_id: &str, outcome_collection_id: &str) -> u32 {

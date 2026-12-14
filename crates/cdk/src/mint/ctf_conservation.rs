@@ -90,13 +90,34 @@ impl<'a> CtfCoverageResolver<'a> {
         let expected = self.expected_asset(key)?;
         let mut resolved = None;
         for keyset in keysets {
-            let coverage = self.resolve_keyset(keyset).await?;
+            let coverage = match self.resolve_keyset(keyset).await {
+                Err(Error::OutputsMustUseRegularKeyset) => {
+                    return Err(self.non_root_keyset_error(keyset).await?)
+                }
+                coverage => coverage?,
+            };
             if coverage.kind != expected {
                 return Err(Error::OutputsMustUseRegularKeyset);
             }
             resolved.get_or_insert(coverage);
         }
         resolved.map(ResolvedCoverage).ok_or(Error::UnknownKeySet)
+    }
+
+    /// Error of a convert keyset that is not collateral or a root keyset of
+    /// this condition. A nested keyset gets 13041, also when one of its
+    /// components belongs to this condition. Reads the keyset's components only
+    /// on this rejection path.
+    async fn non_root_keyset_error(&self, keyset: &Id) -> Result<Error, Error> {
+        let components = self
+            .mint
+            .localstore
+            .get_conditional_keyset_components(keyset)
+            .await?;
+        Ok(match components {
+            Some(components) if components.len() > 1 => Error::ConvertPayoffFeeViolation,
+            _ => Error::OutputsMustUseRegularKeyset,
+        })
     }
 
     fn expected_asset(&self, key: &str) -> Result<AssetKind, Error> {
@@ -158,6 +179,10 @@ impl<'a> CtfCoverageResolver<'a> {
             .0)
     }
 
+    /// A nested keyset never passes: its row names its first component but
+    /// stores the nested collection ID, which is not that component's root
+    /// collection ID. A settlement therefore rejects it like a keyset of
+    /// another condition.
     fn resolve_binding(
         &self,
         binding: Option<(String, String, String)>,

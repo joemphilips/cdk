@@ -112,6 +112,24 @@ pub struct PrepareConditionalKeysetArguments {
     pub final_expiry: Option<u64>,
 }
 
+#[cfg(feature = "conditional-tokens")]
+#[derive(Debug, Clone)]
+/// Arguments for preparing the keyset of a nested collection.
+pub struct PrepareNestedKeysetArguments {
+    /// Collateral unit.
+    pub unit: CurrencyUnit,
+    /// Root components in strictly ascending condition ID order.
+    pub components: Vec<cdk_common::nuts::nut_ctf::NestedComponent>,
+    /// Nested collection identifier.
+    pub nested_collection_id: String,
+    /// Supported denominations.
+    pub amounts: Vec<u64>,
+    /// Input fee in parts per thousand.
+    pub input_fee_ppk: u64,
+    /// Optional final keyset expiry.
+    pub final_expiry: Option<u64>,
+}
+
 impl SignatoryKeySet {
     /// Returns true if `final_expiry` is set and strictly in the past.
     pub fn is_expired(&self) -> bool {
@@ -237,6 +255,21 @@ pub trait Signatory {
         let _ = args;
         Err(Error::Custom(
             "Conditional keyset preparation is not supported by this signatory".to_string(),
+        ))
+    }
+
+    /// Prepare the keyset of a nested collection (NUT-CTF-split-merge).
+    ///
+    /// Persistence and reload follow [`Signatory::prepare_conditional_keyset`].
+    /// A signatory without support fails; it never prepares a root keyset instead.
+    #[cfg(feature = "conditional-tokens")]
+    async fn prepare_nested_keyset(
+        &self,
+        args: PrepareNestedKeysetArguments,
+    ) -> Result<PreparedConditionalKeySet, Error> {
+        let _ = args;
+        Err(Error::Custom(
+            "Nested keyset preparation is not supported by this signatory".to_string(),
         ))
     }
 
