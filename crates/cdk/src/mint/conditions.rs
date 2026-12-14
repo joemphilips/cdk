@@ -1498,6 +1498,32 @@ mod tests {
     }
 
     #[cfg(feature = "test-utils")]
+    #[test]
+    fn a_request_names_at_most_the_maximum_number_of_outcome_collections() {
+        // 23 outcomes have 253 pairs. With four single outcomes these are
+        // one collection more than the maximum.
+        let outcomes: Vec<String> = (0..23).map(|n| format!("O{n:02}")).collect();
+        let mut raw = Vec::new();
+        for (first, a) in outcomes.iter().enumerate() {
+            for b in &outcomes[first + 1..] {
+                raw.push(format!("{a}|{b}"));
+            }
+        }
+        raw.extend(outcomes[..4].iter().cloned());
+        assert_eq!(raw.len(), MAX_OUTCOME_COLLECTIONS + 1);
+
+        let at_the_maximum = &raw[..MAX_OUTCOME_COLLECTIONS];
+        assert_eq!(
+            Mint::canonical_outcome_collections(&outcomes, at_the_maximum).unwrap(),
+            at_the_maximum
+        );
+        let error = Mint::canonical_outcome_collections(&outcomes, &raw).unwrap_err();
+        assert!(
+            matches!(&error, Error::Custom(message) if message.contains("exceed maximum")),
+            "{error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn registration_rejects_serialized_metadata_limit_plus_one_before_fee_validation() {
         let mint = mint_with_registration_fee(1, 1).await;

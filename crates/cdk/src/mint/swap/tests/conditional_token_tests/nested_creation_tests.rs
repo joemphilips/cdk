@@ -6,6 +6,7 @@ use cdk_common::nuts::Proofs;
 
 use super::nested_tests::{
     code, nested_proofs, nested_test_mint, regular_proofs, root_component, set_max_depth,
+    store_mismatched_keyset,
 };
 use super::*;
 
@@ -401,6 +402,74 @@ async fn nested_creation_requires_a_keyset_without_each_component() {
         .unwrap()
         .unwrap();
     assert_eq!(components.len(), 3);
+}
+
+/// A stored keyset is used only when its ID is derived from its stored
+/// components and those components are the ones of the collection.
+#[tokio::test]
+async fn nested_creation_refuses_a_stored_keyset_that_is_not_of_its_collection() {
+    let mint = nested_test_mint().await;
+    set_max_depth(&mint, 3).await;
+    let mut requests = Vec::new();
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for event in ["nested-a", "nested-b", "nested-c"] {
+        let request = enum_request(&["X", "Y"], event);
+        let (_, roots) = register(&mint, &request).await;
+        x.push(root_component(&mint, &roots["X"]).await);
+        y.push(root_component(&mint, &roots["Y"]).await);
+        requests.push(request);
+    }
+    let create = |request: &RegisterConditionRequest, parent: &str| {
+        mint.register_condition(nested(request, parent, Some(&["X"])))
+    };
+    let count_keysets = || async {
+        let page = mint.get_conditional_keysets(None, None, None).await;
+        page.unwrap().keysets.len()
+    };
+    let keysets_before = count_keysets().await;
+
+    // The rows of A∧B name the two X collections. The keyset ID is derived
+    // for the two Y collections.
+    let forged = store_mismatched_keyset(
+        &mint,
+        vec![y[0].clone(), y[1].clone()],
+        vec![x[0].clone(), x[1].clone()],
+    )
+    .await;
+    let ab = collection_id(&mint, &forged).await;
+    // It is not a parent collection, and it is not the keyset of A∧B.
+    let error = create(&requests[2], &ab).await.unwrap_err();
+    assert_eq!(code(error), ErrorCode::InvalidParentCollectionOrDepth);
+    let error = create(&requests[0], &x[1].outcome_collection_id)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), ErrorCode::KeysetNotFound);
+
+    // The keyset ID of A∧C is derived for the two X collections and stored
+    // under their collection ID. Its rows name the two Y collections.
+    let mut ac = vec![x[0].clone(), x[2].clone()];
+    ac.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
+    let mut rows = vec![y[0].clone(), y[2].clone()];
+    rows.sort_by(|a, b| a.condition_id.cmp(&b.condition_id));
+    let (prepared, ac_id) = mint
+        .prepare_nested_keyset(CurrencyUnit::Sat, ac)
+        .await
+        .unwrap();
+    let mut tx = mint.localstore().begin_transaction().await.unwrap();
+    tx.acquire_conditional_keyset_write_lock().await.unwrap();
+    tx.add_nested_conditional_keyset(prepared.info, &ac_id, &rows, unix_time())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    mint.refresh_registered_keysets().await.unwrap();
+    let error = create(&requests[0], &x[2].outcome_collection_id)
+        .await
+        .unwrap_err();
+    assert_eq!(code(error), ErrorCode::KeysetNotFound);
+
+    // The refused requests create no keyset: only the two stored ones are new.
+    assert_eq!(count_keysets().await, keysets_before + 2);
 }
 
 #[tokio::test]
