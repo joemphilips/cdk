@@ -1018,7 +1018,9 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 /// Convert hex string to bytes
 pub fn from_hex(hex: &str) -> Result<Vec<u8>, Error> {
-    if hex.len() % 2 != 0 {
+    // Slicing a string inside a multi-byte character panics, so only ASCII
+    // reaches the slices below.
+    if hex.len() % 2 != 0 || !hex.is_ascii() {
         return Err(Error::InvalidConditionId);
     }
     (0..hex.len())
@@ -1129,6 +1131,9 @@ mod tests {
         assert!(from_hex("zzzz").is_err());
         // Empty hex should work
         assert_eq!(from_hex("").unwrap(), Vec::<u8>::new());
+        // A two-byte character across a slice boundary is an error, not a panic.
+        assert!(from_hex("a\u{e9}b").is_err());
+        assert!(from_hex("\u{e9}\u{e9}").is_err());
     }
 
     #[test]
