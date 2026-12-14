@@ -18,7 +18,7 @@ ur = { version = "0.5.2", default-features = false, features = ["std"] }
 
 [dependencies.cashu]
 path = "../crates/cashu"
-features = ["nostr"]
+features = ["nostr", "conditional-tokens"]
 
 [lib]
 name = "cdk_fuzz"
@@ -318,6 +318,69 @@ bench = false
 [[bin]]
 name = "fuzz_nut21_settings"
 path = "fuzz_targets/fuzz_nut21_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_joint_convert_request"
+path = "fuzz_targets/fuzz_ctf_joint_convert_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_joint_settlement_request"
+path = "fuzz_targets/fuzz_ctf_joint_settlement_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_register_condition_request"
+path = "fuzz_targets/fuzz_ctf_register_condition_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_conditional_keyset_info"
+path = "fuzz_targets/fuzz_ctf_conditional_keyset_info.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_nested_collection_id"
+path = "fuzz_targets/fuzz_ctf_nested_collection_id.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_nested_payout"
+path = "fuzz_targets/fuzz_ctf_nested_payout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_numeric_payout_ratio"
+path = "fuzz_targets/fuzz_ctf_numeric_payout_ratio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_hex"
+path = "fuzz_targets/fuzz_ctf_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ctf_convert_admission"
+path = "fuzz_targets/fuzz_ctf_convert_admission.rs"
 test = false
 doc = false
 bench = false
