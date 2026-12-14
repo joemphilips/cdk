@@ -10,6 +10,7 @@ mod nested_accounting_tests;
 mod nested_creation_tests;
 mod nested_redeem_tests;
 mod nested_tests;
+mod solvency_property_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::panic;

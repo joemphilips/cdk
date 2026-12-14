@@ -9,12 +9,12 @@ use super::nested_tests::{
 };
 use super::*;
 
-fn enum_request(outcomes: &[&str], event_id: &str) -> RegisterConditionRequest {
+pub(super) fn enum_request(outcomes: &[&str], event_id: &str) -> RegisterConditionRequest {
     let (_, announcement) = create_test_announcement(&create_test_oracle(), outcomes, event_id);
     enum_condition_request("nested creation", vec![announcement])
 }
 
-fn numeric_request() -> RegisterConditionRequest {
+pub(super) fn numeric_request() -> RegisterConditionRequest {
     let (_, announcement) = create_digit_decomposition_announcement(
         &create_test_oracle(),
         10,
@@ -40,7 +40,7 @@ fn numeric_request() -> RegisterConditionRequest {
     }
 }
 
-async fn register(
+pub(super) async fn register(
     mint: &Mint,
     request: &RegisterConditionRequest,
 ) -> (String, HashMap<String, Id>) {
@@ -50,7 +50,7 @@ async fn register(
 
 /// The registration request of a condition with a parent collection. Its
 /// tags differ from the registration: they are ignored.
-fn nested(
+pub(super) fn nested(
     request: &RegisterConditionRequest,
     parent: &str,
     collections: Option<&[&str]>,
