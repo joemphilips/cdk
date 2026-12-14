@@ -3111,6 +3111,9 @@ max_pool_entries = 128
         let mut changed = info.clone();
         changed.outcome_collection = Some("NO".to_string());
         assert!(rejected(&seed, &changed, &stored));
+        let mut changed = info.clone();
+        changed.condition_id = Some(b.condition_id.clone());
+        assert!(rejected(&seed, &changed, &stored));
         // A nested collection ID that is not the sum of the components.
         let mut changed = info.clone();
         changed.outcome_collection_id = Some(nested_id(&[a.clone(), component(22, "LO")]));
