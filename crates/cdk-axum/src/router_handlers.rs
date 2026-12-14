@@ -1299,11 +1299,52 @@ pub(crate) async fn post_ctf_convert(
     }
 }
 
+/// The top-level members that select the form of a convert body. A member
+/// counts as present also when its value is `null`.
+#[cfg(feature = "conditional-tokens")]
+#[derive(Debug, serde::Deserialize)]
+struct CtfConvertForm {
+    #[serde(default, deserialize_with = "json_member_present")]
+    condition_id: bool,
+    #[serde(default, deserialize_with = "json_member_present")]
+    condition_ids: bool,
+}
+
+#[cfg(feature = "conditional-tokens")]
+fn json_member_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer).map(|_| true)
+}
+
+#[cfg(feature = "conditional-tokens")]
+impl CtfConvertForm {
+    /// The rejection of a body that has `condition_ids` where no joint form
+    /// is served: 13041 with both members, otherwise 13051.
+    fn joint_rejection(&self) -> Response {
+        into_response(if self.condition_id {
+            cdk::Error::ConvertPayoffFeeViolation
+        } else {
+            cdk::Error::InvalidParentCollectionOrDepth
+        })
+    }
+}
+
 #[cfg(feature = "conditional-tokens")]
 async fn process_single_party_ctf_convert(
     state: &MintState,
     payload: &[u8],
 ) -> Result<Response, Response> {
+    let Json(form) =
+        Json::<CtfConvertForm>::from_bytes(payload).map_err(|error| error.into_response())?;
+    if form.condition_ids {
+        // A body must not name its conditions twice (13041).
+        if form.condition_id {
+            return Err(form.joint_rejection());
+        }
+        return process_ctf_joint_convert(state, payload).await;
+    }
     let Json(payload) = Json::<cdk::nuts::nut_ctf::CtfConvertRequest>::from_bytes(payload)
         .map_err(|error| error.into_response())?;
     let response = state
@@ -1312,6 +1353,24 @@ async fn process_single_party_ctf_convert(
         .await
         .map_err(|err| {
             tracing::error!("Could not process CTF convert: {}", err);
+            into_response(err)
+        })?;
+    Ok(Json(response).into_response())
+}
+
+#[cfg(feature = "conditional-tokens")]
+async fn process_ctf_joint_convert(
+    state: &MintState,
+    payload: &[u8],
+) -> Result<Response, Response> {
+    let Json(payload) = Json::<cdk::nuts::nut_ctf::CtfJointConvertRequest>::from_bytes(payload)
+        .map_err(|error| error.into_response())?;
+    let response = state
+        .mint
+        .process_ctf_joint_convert(payload)
+        .await
+        .map_err(|err| {
+            tracing::error!("Could not process CTF joint convert: {}", err);
             into_response(err)
         })?;
     Ok(Json(response).into_response())
@@ -1329,6 +1388,13 @@ async fn process_multi_party_ctf_convert(
         .as_ref()
         .and_then(|settings| settings.multi_party())
         .ok_or_else(multi_party_unavailable_response)?;
+    // A settlement over several conditions is not served. Reject it here
+    // rather than rely on the strict decoder of a settlement on one condition.
+    if let Ok(form) = serde_json::from_slice::<CtfConvertForm>(payload) {
+        if form.condition_ids {
+            return Err(form.joint_rejection());
+        }
+    }
     let limits = settings.structural_limits().map_err(|error| {
         tracing::error!("Invalid advertised multi-party CTF settings: {error}");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -2445,5 +2511,105 @@ mod settlement_info_http_tests {
                 "max_pool_entries": 128
             })
         );
+    }
+}
+
+#[cfg(all(test, feature = "conditional-tokens"))]
+mod joint_convert_http_tests {
+    use std::sync::Arc;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use cdk::mint::{MintBuilder, UnitConfig};
+    use cdk::nuts::nut_ctf::NutCtfSettlementSettings;
+    use cdk::nuts::CurrencyUnit;
+    use tower::ServiceExt;
+
+    /// A body with `condition_ids` is a joint convert when it has no
+    /// `participants`. With `condition_id` as well, or as a settlement, it is
+    /// rejected and never reaches a convert or settlement on one condition.
+    #[tokio::test]
+    async fn condition_ids_select_the_joint_convert() {
+        let db = Arc::new(
+            cdk_sqlite::mint::memory::empty()
+                .await
+                .expect("mint database"),
+        );
+        let mut builder = MintBuilder::new(db.clone());
+        builder
+            .configure_unit(
+                CurrencyUnit::Sat,
+                UnitConfig {
+                    amounts: vec![1, 2, 4, 8],
+                    input_fee_ppk: 1,
+                },
+            )
+            .expect("unit");
+        let mint = builder
+            .with_ctf_max_depth(2)
+            .expect("max depth")
+            .with_ctf_settlement_settings(
+                NutCtfSettlementSettings::new(32, 512, 512, 1_048_576, 86_400, 128)
+                    .expect("settlement settings"),
+            )
+            .expect("settlement advertisement")
+            .build_with_seed(db, &[9; 64])
+            .await
+            .expect("mint");
+        let router = crate::create_mint_router(Arc::new(mint), Vec::new())
+            .await
+            .expect("router");
+
+        // Unregistered conditions: a request that reaches the lookup gets 13021.
+        let (low, high) = ("0a".repeat(32), "f0".repeat(32));
+        let entries = serde_json::json!({"*": []});
+        let participants = serde_json::json!([
+            {"inputs": [], "outputs": []},
+            {"inputs": [], "outputs": []}
+        ]);
+        let cases = [
+            (
+                serde_json::json!({"condition_ids": [low, high], "inputs": entries, "outputs": entries}),
+                13021,
+            ),
+            (
+                serde_json::json!({"condition_ids": [low, "a0".repeat(32), high], "inputs": entries, "outputs": entries}),
+                13051,
+            ),
+            (
+                serde_json::json!({"condition_id": low, "condition_ids": [low, high], "inputs": entries, "outputs": entries}),
+                13041,
+            ),
+            (
+                serde_json::json!({"condition_id": low, "inputs": entries, "outputs": entries}),
+                13021,
+            ),
+            (
+                serde_json::json!({"condition_ids": [low, high], "participants": participants}),
+                13051,
+            ),
+            (
+                serde_json::json!({"condition_id": low, "condition_ids": [low, high], "participants": participants}),
+                13041,
+            ),
+        ];
+        for (body, expected) in cases {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/ctf/convert")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            let error: serde_json::Value = serde_json::from_slice(&bytes).expect("error body");
+            assert_eq!(error["code"], expected, "{body}");
+        }
     }
 }
