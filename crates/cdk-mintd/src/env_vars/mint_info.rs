@@ -2,6 +2,7 @@
 
 use std::env;
 
+#[cfg(feature = "conditional-tokens")]
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::config::MintInfo;

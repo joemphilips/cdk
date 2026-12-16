@@ -586,7 +586,7 @@ fn msats_to_sats(
         return Err(crate::payment::Error::UnsupportedUnit);
     }
     Ok(Amount::new(
-        div_ceil(amount.value(), MSAT_IN_SAT),
+        amount.value().div_ceil(MSAT_IN_SAT),
         CurrencyUnit::Sat,
     ))
 }
@@ -817,10 +817,6 @@ pub fn convert_outgoing_response_to_unit(
         (CurrencyUnit::Sat, CurrencyUnit::Msat) => convert_make_payment_response_to_msat(response),
         _ => Err(crate::payment::Error::UnsupportedUnit),
     }
-}
-
-fn div_ceil(numerator: u64, denominator: u64) -> u64 {
-    numerator / denominator + u64::from(numerator % denominator != 0)
 }
 
 #[cfg(test)]

@@ -4042,11 +4042,23 @@ engine = "sqlite"
             .unwrap();
         tx.commit().await.unwrap();
 
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bitcaster.config.toml");
-        let mut settings = config::Settings::try_new(Some(path)).unwrap();
-        settings.info.mnemonic = Some(TEST_MNEMONIC.to_string());
-        settings.info.listen_port = 0;
-        settings.fake_wallet = Some(config::FakeWallet::default());
+        let settings = config::Settings {
+            info: config::Info {
+                mnemonic: Some(TEST_MNEMONIC.to_string()),
+                listen_port: 0,
+                ..Default::default()
+            },
+            payment_backend: vec![config::PaymentBackend {
+                backend: PaymentBackendType::FakeWallet,
+                unit: CurrencyUnit::Msat,
+                ..Default::default()
+            }],
+            fake_wallet: Some(config::FakeWallet {
+                supported_units: vec![CurrencyUnit::Msat],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let error = run_mintd_with_shutdown(
             &work_dir,
             &settings,
@@ -5183,6 +5195,7 @@ backend = "fakewallet"
         assert!(!work_dir.exists());
     }
 
+    #[cfg(feature = "conditional-tokens")]
     #[test]
     fn operated_config_uses_msat_with_unchanged_economic_limits() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bitcaster.config.toml");
@@ -5194,7 +5207,6 @@ backend = "fakewallet"
         assert_eq!(rail.max_mint, 500_000_000.into());
         assert_eq!(rail.min_melt, 1_000.into());
         assert_eq!(rail.max_melt, 500_000_000.into());
-        #[cfg(feature = "conditional-tokens")]
         assert_eq!(
             settings.mint_info.ctf_registration_fees,
             Some(vec![config::CtfRegistrationFeeConfig {

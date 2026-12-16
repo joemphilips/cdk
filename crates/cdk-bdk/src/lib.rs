@@ -261,7 +261,7 @@ impl CdkBdk {
     ) -> Result<u64, Error> {
         Self::ensure_amount_unit(unit, amount)?;
 
-        if unit == &CurrencyUnit::Msat && amount.value() % MSAT_IN_SAT != 0 {
+        if unit == &CurrencyUnit::Msat && !amount.value().is_multiple_of(MSAT_IN_SAT) {
             return Err(Error::FractionalSatoshiAmount {
                 amount_msat: amount.value(),
             });

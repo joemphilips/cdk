@@ -227,6 +227,7 @@ impl Mint {
     ///
     /// CTF terminal rejection uses this after its authorization cutoff. It never
     /// signs these outputs.
+    #[cfg(feature = "conditional-tokens")]
     #[instrument(skip_all)]
     pub(super) fn verify_outputs_historically(
         &self,
@@ -284,6 +285,7 @@ impl Mint {
     /// Verify input structure and DHKE proofs without current keyset lifecycle checks.
     ///
     /// This is limited to CTF terminal rejection after an authorization cutoff.
+    #[cfg(feature = "conditional-tokens")]
     #[instrument(skip_all)]
     pub(super) async fn verify_inputs_historically(
         &self,
