@@ -10,8 +10,8 @@ use cdk_common::quote_id::QuoteId;
 use cdk_common::util::unix_time;
 use cdk_common::{
     database, ensure_cdk, Amount, BatchMintRequest, BlindedMessage, CurrencyUnit, Error,
-    MintQuoteBolt11Response, MintQuoteBolt12Response, MintQuoteOnchainResponse, MintQuoteState,
-    MintRequest, MintResponse, NotificationPayload, PaymentMethod, PublicKey,
+    MintQuoteBolt11Response, MintQuoteBolt12Response, MintQuoteState, MintRequest, MintResponse,
+    NotificationPayload, PaymentMethod, PublicKey,
 };
 use tracing::instrument;
 
@@ -406,9 +406,10 @@ impl Mint {
                 self.pubsub_manager
                     .publish(NotificationPayload::MintQuoteBolt12Response(res));
             } else if payment_method.is_onchain() {
-                let res: MintQuoteOnchainResponse<QuoteId> = quote.clone().try_into()?;
+                let res = Self::onchain_quote_response(&self.payment_processors, quote).await?;
                 self.pubsub_manager
-                    .publish(NotificationPayload::MintQuoteOnchainResponse(res));
+                    .publish(NotificationPayload::MintQuoteOnchainResponse(res.clone()));
+                return Ok(MintQuoteResponse::Onchain(res));
             }
 
             quote.try_into()
@@ -655,7 +656,13 @@ impl Mint {
 
                 self.check_mint_quote_paid(&mut quote).await?;
 
-                responses.push(quote.try_into()?);
+                responses.push(if quote.payment_method.is_onchain() {
+                    MintQuoteResponse::Onchain(
+                        Self::onchain_quote_response(&self.payment_processors, quote).await?,
+                    )
+                } else {
+                    quote.try_into()?
+                });
             }
 
             Ok(responses)
@@ -1173,6 +1180,28 @@ mod batch_mint_tests {
 
         fn cancel_payment_event_stream(&self) {}
 
+        async fn detected_onchain_payments(
+            &self,
+            _id: &PaymentIdentifier,
+            _request: &str,
+        ) -> Result<Option<Vec<payment::DetectedOnchainPayment>>, Self::Err> {
+            match self.check_count.load(Ordering::Relaxed) {
+                0 | 1 => {}
+                2 => return Ok(None),
+                _ => return Err(payment::Error::UnsupportedPaymentOption),
+            }
+            Ok(Some(
+                (0..51)
+                    .map(|index| payment::DetectedOnchainPayment {
+                        outpoint: format!("{}:{index}", "0".repeat(64)),
+                        amount: Amount::new(1_500_000, CurrencyUnit::Msat),
+                        confirmations: 0,
+                        eligible: true,
+                    })
+                    .collect(),
+            ))
+        }
+
         async fn check_incoming_payment_status(
             &self,
             _payment_identifier: &PaymentIdentifier,
@@ -1334,10 +1363,50 @@ mod batch_mint_tests {
             mint.check_mint_quote(&quote_id),
             mint.check_mint_quote(&quote_id)
         );
-        first.expect("first quote status check");
-        second.expect("second quote status check");
+        for result in [first, second] {
+            let super::MintQuoteResponse::Onchain(response) = result.unwrap() else {
+                panic!("expected onchain")
+            };
+            let outputs = response.payments.unwrap();
+            assert_eq!(outputs.len(), 50);
+            assert_eq!(outputs[0].amount, Amount::from(1500));
+            assert_eq!(response.amount_paid, Amount::from(0));
+        }
 
         assert_eq!(check_count.load(Ordering::Relaxed), 1);
+        let mut subscription = mint
+            .pubsub_manager()
+            .subscribe(cdk_common::subscription::Params {
+                kind: cdk_common::nut17::Kind::OnchainMintQuote,
+                filters: vec![quote_id.to_string()],
+                id: Arc::new("deposit".into()),
+            })
+            .unwrap();
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let cdk_common::NotificationPayload::MintQuoteOnchainResponse(response) =
+            snapshot.into_inner()
+        else {
+            panic!("expected initial onchain snapshot")
+        };
+        assert_eq!(response.payments.unwrap()[0].amount, Amount::from(1500));
+        assert_eq!(check_count.load(Ordering::Relaxed), 1);
+
+        // Both an unsupported query and a backend error omit the field.
+        for count in [2, 3] {
+            check_count.store(count, Ordering::Relaxed);
+            let super::MintQuoteResponse::Onchain(response) =
+                mint.check_mint_quote(&quote_id).await.unwrap()
+            else {
+                panic!("expected onchain")
+            };
+            assert!(serde_json::to_value(response)
+                .unwrap()
+                .get("payments")
+                .is_none());
+        }
         let last_checked = mint
             .localstore()
             .get_mint_quote(&quote_id)

@@ -532,7 +532,7 @@ fn apply_onchain_settings(settings: &mut cdk_mintd::config::Settings, bdk_mnemon
             ..Default::default()
         },
         num_confs: 1,
-        sync_interval_secs: 1,
+        sync_interval_secs: Some(1),
         ..Default::default()
     });
 }

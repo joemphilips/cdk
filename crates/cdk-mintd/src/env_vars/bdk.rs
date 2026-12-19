@@ -5,6 +5,8 @@ use std::env;
 use crate::config::Bdk;
 
 pub const BDK_MNEMONIC_ENV_VAR: &str = "CDK_MINTD_BDK_MNEMONIC";
+pub const BDK_ZMQ_RAWTX_ENV_VAR: &str = "CDK_MINTD_BDK_ZMQ_RAWTX";
+pub const BDK_ZMQ_HASHBLOCK_ENV_VAR: &str = "CDK_MINTD_BDK_ZMQ_HASHBLOCK";
 pub const BDK_NETWORK_ENV_VAR: &str = "CDK_MINTD_BDK_NETWORK";
 pub const BDK_BITCOIND_RPC_HOST_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_HOST";
 pub const BDK_BITCOIND_RPC_PORT_ENV_VAR: &str = "CDK_MINTD_BDK_BITCOIND_RPC_PORT";
@@ -40,6 +42,13 @@ impl Bdk {
     pub fn from_env(mut self) -> Self {
         if let Ok(mnemonic) = env::var(BDK_MNEMONIC_ENV_VAR) {
             self.mnemonic = Some(mnemonic);
+        }
+
+        if let Ok(endpoint) = env::var(BDK_ZMQ_RAWTX_ENV_VAR) {
+            self.zmq_rawtx = Some(endpoint);
+        }
+        if let Ok(endpoint) = env::var(BDK_ZMQ_HASHBLOCK_ENV_VAR) {
+            self.zmq_hashblock = Some(endpoint);
         }
 
         if let Ok(network) = env::var(BDK_NETWORK_ENV_VAR) {
@@ -126,7 +135,7 @@ impl Bdk {
 
         if let Ok(sync_interval_secs) = env::var(BDK_SYNC_INTERVAL_SECS_ENV_VAR) {
             if let Ok(sync_interval_secs) = sync_interval_secs.parse::<u64>() {
-                self.sync_interval_secs = sync_interval_secs;
+                self.sync_interval_secs = Some(sync_interval_secs);
             }
         }
 

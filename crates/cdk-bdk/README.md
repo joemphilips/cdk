@@ -39,6 +39,8 @@ let chain_source = ChainSource::BitcoinRpc(BitcoinRpcConfig {
     user: "user".to_string(),
     password: "password".to_string(),
     wallet_rescan_from_height: None,
+    zmq_rawtx: None,
+    zmq_hashblock: None,
 });
 
 let backend = CdkBdk::new(
@@ -137,3 +139,25 @@ shows a sync lag.
   cdk-common and cdk. See `TODO(#TBD)` in
   `crates/cdk-common/src/payment.rs` (`from_melt_quote_with_fee`) and
   `crates/cdk/src/mint/melt/mod.rs` (`get_melt_onchain_quote_impl`).
+
+## Bitcoin Core notifications
+
+Both ZMQ endpoints must come from the same trusted bitcoind as RPC, on
+loopback or a private network. Never use a shared or remote relay.
+For faster deposit reporting, start bitcoind with
+`-zmqpubrawtx=tcp://127.0.0.1:28332 -zmqpubhashblock=tcp://127.0.0.1:28333`.
+Set either or both matching endpoints in mintd.
+
+```toml
+[bdk]
+chain_source_type = "bitcoinrpc"
+sync_interval_secs = 10
+zmq_rawtx = "tcp://127.0.0.1:28332"
+zmq_hashblock = "tcp://127.0.0.1:28333"
+```
+
+`hashblock` wakes RPC sync. Bitcoin RPC polls every 10 seconds by default,
+including during reconnects. Esplora and Electrum default to 30 seconds. Without `rawtx`, only confirmed outputs appear.
+Mempool observations are best effort and held in memory. Missed transactions
+appear once mined. Only confirmed outputs meeting the minimum and required
+depth count toward `amount_paid`.

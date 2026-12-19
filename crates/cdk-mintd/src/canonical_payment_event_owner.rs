@@ -11,9 +11,9 @@ use cdk_common::payment::unit_converter::{
     validate_outgoing_response, SatMsatBackends,
 };
 use cdk_common::payment::{
-    CreateIncomingPaymentResponse, DynMintPayment, Event, IncomingPaymentOptions,
-    MakePaymentResponse, MintPayment, OutgoingPaymentOptions, PaymentIdentifier,
-    PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
+    CreateIncomingPaymentResponse, DetectedOnchainPayment, DynMintPayment, Event,
+    IncomingPaymentOptions, MakePaymentResponse, MintPayment, OutgoingPaymentOptions,
+    PaymentIdentifier, PaymentQuoteResponse, SettingsResponse, WaitPaymentResponse,
 };
 use futures::{Stream, StreamExt};
 
@@ -293,6 +293,16 @@ impl MintPayment for CanonicalPaymentEventOwner {
         self.inner.cancel_payment_event_stream();
     }
 
+    async fn detected_onchain_payments(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+        request: &str,
+    ) -> Result<Option<Vec<DetectedOnchainPayment>>, Self::Err> {
+        self.inner
+            .detected_onchain_payments(payment_identifier, request)
+            .await
+    }
+
     async fn check_incoming_payment_status(
         &self,
         payment_identifier: &PaymentIdentifier,
@@ -384,6 +394,16 @@ impl MintPayment for CallStatusOnlyPayment {
     }
 
     fn cancel_payment_event_stream(&self) {}
+
+    async fn detected_onchain_payments(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+        request: &str,
+    ) -> Result<Option<Vec<DetectedOnchainPayment>>, Self::Err> {
+        self.inner
+            .detected_onchain_payments(payment_identifier, request)
+            .await
+    }
 
     async fn check_incoming_payment_status(
         &self,

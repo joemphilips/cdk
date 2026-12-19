@@ -1062,6 +1062,7 @@ mod tests {
         client.set_mint_quote_status_response(
             &quote.id,
             MintQuoteResponse::Onchain(cdk_common::nuts::nut30::MintQuoteOnchainResponse {
+                payments: None,
                 quote: quote.id.clone(),
                 request: quote.request.clone(),
                 unit: quote.unit.clone(),
@@ -1108,6 +1109,7 @@ mod tests {
         client.set_mint_quote_status_response(
             "lost-quote",
             MintQuoteResponse::Onchain(cdk_common::nuts::nut30::MintQuoteOnchainResponse {
+                payments: None,
                 quote: "lost-quote".to_string(),
                 request: "onchain-address".to_string(),
                 unit: CurrencyUnit::Sat,
@@ -1373,6 +1375,7 @@ mod tests {
     fn fetched_onchain_mint_quote_does_not_use_amount_paid_as_amount() {
         let response =
             MintQuoteResponse::Onchain(cdk_common::nuts::nut30::MintQuoteOnchainResponse {
+                payments: None,
                 quote: "quote-id".to_string(),
                 request: "bc1qexample".to_string(),
                 unit: CurrencyUnit::Sat,

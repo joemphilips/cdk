@@ -641,6 +641,13 @@ impl crate::config::Bdk {
         Ok(())
     }
 
+    fn sync_interval(&self, source: &cdk_bdk::ChainSource) -> u64 {
+        self.sync_interval_secs.unwrap_or(match source {
+            cdk_bdk::ChainSource::BitcoinRpc(_) => 10,
+            _ => 30,
+        })
+    }
+
     fn chain_source(&self) -> anyhow::Result<cdk_bdk::ChainSource> {
         use anyhow::bail;
 
@@ -696,6 +703,8 @@ impl crate::config::Bdk {
                         user,
                         password,
                         wallet_rescan_from_height: self.wallet_rescan_from_height,
+                        zmq_rawtx: self.zmq_rawtx.clone(),
+                        zmq_hashblock: self.zmq_hashblock.clone(),
                     },
                 ))
             }
@@ -709,10 +718,30 @@ mod bdk_tests {
     use super::*;
 
     #[test]
+    fn interval_defaults_follow_resolved_source_unless_configured() {
+        for (source, default) in [("bitcoinrpc", 10), ("esplora", 30), ("electrum", 30)] {
+            let document = format!(
+                r#"chain_source_type = "{source}"
+esplora_url = "http://localhost"
+electrum_url = "tcp://localhost:50001""#
+            );
+            for (suffix, expected) in [("", default), ("\nsync_interval_secs = 19", 19)] {
+                let config: config::Bdk = toml::from_str(&(document.clone() + suffix)).unwrap();
+                assert_eq!(
+                    config.sync_interval(&config.chain_source().unwrap()),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn forwards_bitcoin_rpc_wallet_rescan_height() {
         let config = config::Bdk {
             chain_source_type: Some("bitcoinrpc".to_string()),
             wallet_rescan_from_height: Some(850000),
+            zmq_rawtx: Some("tcp://localhost:28332".to_owned()),
+            zmq_hashblock: Some("tcp://localhost:28333".to_owned()),
             ..Default::default()
         };
 
@@ -722,6 +751,11 @@ mod bdk_tests {
         {
             cdk_bdk::ChainSource::BitcoinRpc(config) => {
                 assert_eq!(config.wallet_rescan_from_height, Some(850000));
+                assert_eq!(config.zmq_rawtx.as_deref(), Some("tcp://localhost:28332"));
+                assert_eq!(
+                    config.zmq_hashblock.as_deref(),
+                    Some("tcp://localhost:28333")
+                );
             }
             _ => panic!("expected a Bitcoin RPC chain source"),
         }
@@ -827,6 +861,7 @@ impl OnchainBackendSetup for crate::config::Bdk {
         let (mnemonic, network) = self.wallet_identity()?;
 
         let chain_source = self.chain_source()?;
+        let interval = self.sync_interval(&chain_source);
 
         // `min_mint` counts in the route unit. Each deposit output must reach
         // it, so an msat minimum rounds up to the next whole sat.
@@ -853,7 +888,7 @@ impl OnchainBackendSetup for crate::config::Bdk {
             self.num_confs,
             min_receive_amount_sat,
             self.min_send_amount_sat,
-            self.sync_interval_secs,
+            interval,
             None,
             None,
         )?;

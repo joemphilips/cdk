@@ -498,6 +498,7 @@ mod tests {
 
         let onchain = classify_payment_notification(NotificationPayload::MintQuoteOnchainResponse(
             MintQuoteOnchainResponse::<String> {
+                payments: None,
                 quote: "onchain_quote".to_string(),
                 request: "test_request".to_string(),
                 unit: CurrencyUnit::Sat,
@@ -633,6 +634,7 @@ mod tests {
         assert!(
             classify_payment_notification(NotificationPayload::MintQuoteOnchainResponse(
                 MintQuoteOnchainResponse::<String> {
+                    payments: None,
                     quote: "onchain_quote".to_string(),
                     request: "test_request".to_string(),
                     unit: CurrencyUnit::Sat,

@@ -13,6 +13,8 @@ pub mod bitcoin_rpc;
 pub mod electrum;
 #[cfg(feature = "esplora")]
 pub mod esplora;
+#[cfg(feature = "bitcoin-rpc")]
+mod zmq;
 
 /// Configuration for connecting to Bitcoin RPC
 #[derive(Clone)]
@@ -31,6 +33,10 @@ pub struct BitcoinRpcConfig {
     /// this when restoring a wallet from seed to scan from a known birthday
     /// height. Existing wallets are never rewound.
     pub wallet_rescan_from_height: Option<u32>,
+    /// Optional Bitcoin Core ZMQ rawtx endpoint (tcp://host:port).
+    pub zmq_rawtx: Option<String>,
+    /// Optional Bitcoin Core ZMQ hashblock endpoint (tcp://host:port).
+    pub zmq_hashblock: Option<String>,
 }
 
 impl fmt::Debug for BitcoinRpcConfig {
@@ -148,6 +154,33 @@ impl BroadcastFailure {
 impl ChainSource {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "bitcoin-rpc")]
+            Self::BitcoinRpc(config) => {
+                for endpoint in [&config.zmq_rawtx, &config.zmq_hashblock]
+                    .into_iter()
+                    .flatten()
+                {
+                    let valid = match endpoint.parse::<zeromq::Endpoint>() {
+                        Ok(zeromq::Endpoint::Tcp(host, 1..)) => match host {
+                            zeromq::Host::Domain(name) => name.split('.').all(|label| {
+                                !label.is_empty()
+                                    && !label.starts_with('-')
+                                    && !label.ends_with('-')
+                                    && label
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            }),
+                            _ => true,
+                        },
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(Error::InvalidConfig(
+                            "ZMQ endpoints require tcp://host:port".to_owned(),
+                        ));
+                    }
+                }
+            }
             #[cfg(feature = "esplora")]
             Self::Esplora(config) if config.parallel_requests == 0 => {
                 return Err(Error::InvalidConfig(
@@ -192,7 +225,16 @@ impl ChainSource {
             }
             #[cfg(feature = "bitcoin-rpc")]
             ChainSource::BitcoinRpc(config) => {
-                bitcoin_rpc::sync_bitcoin_rpc(cdk_bdk, config, cancel_token).await
+                bitcoin_rpc::sync_bitcoin_rpc(
+                    cdk_bdk,
+                    config,
+                    cancel_token,
+                    bitcoin_rpc::new_rpc_client,
+                    |endpoint, topic, wake| {
+                        zmq::subscribe(endpoint, topic, cdk_bdk.detections.clone(), wake)
+                    },
+                )
+                .await
             }
             #[allow(unreachable_patterns)]
             _ => unreachable!("ChainSource must have at least one feature enabled"),
@@ -248,6 +290,8 @@ mod tests {
             user: "rpc-user".to_string(),
             password: "rpc-password-secret".to_string(),
             wallet_rescan_from_height: Some(800_000),
+            zmq_rawtx: None,
+            zmq_hashblock: None,
         };
 
         let debug = format!("{config:?}");

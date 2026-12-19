@@ -7,7 +7,8 @@ use bdk_bitcoind_rpc::BlockEvent;
 use bdk_wallet::bitcoin::{Block, Transaction};
 use bdk_wallet::chain::{BlockId, CheckPoint};
 use bdk_wallet::Update;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinSet;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -15,12 +16,15 @@ use crate::chain::{BitcoinRpcConfig, BroadcastErrorKind, BroadcastFailure, Broad
 use crate::error::Error;
 use crate::{CdkBdk, WalletWithDb};
 
-pub(crate) fn initial_checkpoint(config: &BitcoinRpcConfig) -> Result<BlockId, Error> {
-    let client = Client::new(
+pub(super) fn new_rpc_client(config: &BitcoinRpcConfig) -> Result<Client, BitcoinRpcError> {
+    Client::new(
         &format!("http://{}:{}", config.host, config.port),
         Auth::UserPass(config.user.clone(), config.password.clone()),
     )
-    .map_err(|source| Error::ChainTipFetchFailed { source })?;
+}
+
+pub(crate) fn initial_checkpoint(config: &BitcoinRpcConfig) -> Result<BlockId, Error> {
+    let client = new_rpc_client(config).map_err(|source| Error::ChainTipFetchFailed { source })?;
     let chain_info = client
         .get_blockchain_info()
         .map_err(|source| Error::ChainTipFetchFailed { source })?;
@@ -289,19 +293,75 @@ where
     }
 }
 
-pub(crate) async fn sync_bitcoin_rpc(
+// Run separately from block fetching so a slow mempool RPC cannot delay credit.
+fn prune_mempool<C>(
+    detections: &Mutex<crate::receive::service::Detections>,
+    client: &C,
+    cancel: &CancellationToken,
+) where
+    C: RpcApi,
+{
+    use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc;
+
+    let state = detections.blocking_lock();
+    let cutoff = state.sequence;
+    let txids: std::collections::HashSet<_> =
+        state.pending.keys().map(|point| point.txid).collect();
+    drop(state);
+    for txid in txids {
+        if cancel.is_cancelled() {
+            break;
+        }
+        // Core returns RPC_INVALID_ADDRESS_OR_KEY for a missing mempool tx.
+        // Leave observations intact on transport errors or other RPC failures.
+        match client.call::<serde_json::Value>("getmempoolentry", &[serde_json::json!(txid)]) {
+            Err(BitcoinRpcError::JsonRpc(jsonrpc::error::Error::Rpc(err))) if err.code == -5 => {
+                detections
+                    .blocking_lock()
+                    .pending
+                    .retain(|point, (_, seen)| point.txid != txid || *seen > cutoff);
+            }
+            Err(error) => tracing::debug!(%error, "Could not check mempool entry"),
+            Ok(_) => {}
+        }
+    }
+}
+
+pub(crate) async fn sync_bitcoin_rpc<C, F, L, Fut>(
     cdk_bdk: &CdkBdk,
     config: &BitcoinRpcConfig,
     cancel_token: CancellationToken,
-) -> Result<(), Error> {
+    client_factory: F,
+    subscribe: L,
+) -> Result<(), Error>
+where
+    C: RpcApi + Send + Sync + 'static,
+    F: Fn(&BitcoinRpcConfig) -> Result<C, BitcoinRpcError> + Clone + Send + 'static,
+    L: Fn(String, &'static str, Arc<Notify>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let mut sync_interval = interval(Duration::from_secs(cdk_bdk.sync_interval_secs));
     // Skip the backlog after a slow sync to avoid catch-up bursts.
     sync_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let apply_chunk_size = cdk_bdk.sync_config.apply_chunk_size.max(1);
     let warn_ms = cdk_bdk.sync_config.lock_hold_warn_ms;
 
+    let wake = Arc::new(Notify::new());
+    let mut listeners = Vec::new();
+    for (topic, endpoint) in [
+        ("rawtx", &config.zmq_rawtx),
+        ("hashblock", &config.zmq_hashblock),
+    ] {
+        if let Some(endpoint) = endpoint {
+            listeners.push((topic, endpoint, JoinSet::new(), 0));
+        }
+    }
+    let mut cleanup = JoinSet::new();
+    let cleanup_cancel = cancel_token.child_token();
+    let _cancel_on_drop = cleanup_cancel.clone().drop_guard();
+
     // Persist RPC client across sync iterations; re-create on error.
-    let mut rpc_client: Option<Arc<Client>> = None;
+    let mut rpc_client: Option<Arc<C>> = None;
     let mut consecutive_failures: u32 = 0;
 
     tracing::info!(
@@ -311,23 +371,41 @@ pub(crate) async fn sync_bitcoin_rpc(
         "Starting continuous block monitoring via Bitcoin RPC"
     );
     loop {
+        // One set per topic preserves the identity of a panicking task.
+        for (topic, endpoint, tasks, backoff) in &mut listeners {
+            let delay = if tasks.try_join_next().is_some() {
+                super::zmq::retry_delay(backoff, || {
+                    tracing::warn!(topic = *topic, "ZMQ listener ended, restarting")
+                })
+            } else if tasks.is_empty() {
+                Duration::ZERO
+            } else {
+                continue;
+            };
+            let listener = subscribe((*endpoint).clone(), topic, wake.clone());
+            tasks.spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                listener.await;
+            });
+        }
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 tracing::info!("Wallet sync cancelled via cancel token");
                 break;
             }
-            _ = sync_interval.tick() => {
+            _ = async {
+                tokio::select! {
+                    _ = sync_interval.tick() => {}
+                    _ = wake.notified() => {}
+                }
+            } => {
                 // Lazily construct the RPC client; rebuild on prior error.
                 let client = match &rpc_client {
                     Some(c) => Arc::clone(c),
                     None => {
-                        match Client::new(
-                            &format!("http://{}:{}", config.host, config.port),
-                            Auth::UserPass(
-                                config.user.clone(),
-                                config.password.clone(),
-                            ),
-                        ) {
+                        match client_factory(config) {
                             Ok(c) => {
                                 let arc = Arc::new(c);
                                 rpc_client = Some(Arc::clone(&arc));
@@ -358,6 +436,26 @@ pub(crate) async fn sync_bitcoin_rpc(
                 if cancel_token.is_cancelled() {
                     break;
                 }
+                if result.is_ok() {
+                    cdk_bdk.run_reconciliation().await;
+                }
+
+                // The RPC transport serializes requests per client. Keep slow
+                // mempool lookups off the block client and allow only one pass.
+                cleanup.try_join_next();
+                if config.zmq_rawtx.is_some() && cleanup.is_empty()
+                    && !cdk_bdk.detections.lock().await.pending.is_empty()
+                {
+                    let detections = cdk_bdk.detections.clone();
+                    let cancel = cleanup_cancel.clone();
+                    let config = config.clone();
+                    let factory = client_factory.clone();
+                    cleanup.spawn_blocking(move || match factory(&config) {
+                        Ok(client) => prune_mempool(&detections, &client, &cancel),
+                        Err(error) => tracing::debug!(%error, "Mempool RPC unavailable"),
+                    });
+                }
+
                 let any_applied = match result {
                     Ok(any_applied) => any_applied,
                     Err(error) => {
@@ -391,8 +489,6 @@ pub(crate) async fn sync_bitcoin_rpc(
                     );
                 }
                 consecutive_failures = 0;
-
-                cdk_bdk.run_reconciliation().await;
             }
         }
     }
@@ -546,7 +642,10 @@ mod tests {
     const TIP_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const BIRTHDAY_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
+    type RpcHook = Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
+
     struct TestRpc {
+        hook: Option<RpcHook>,
         chain: Vec<Block>,
         stale: Vec<Block>,
         fail_block: Option<BlockHash>,
@@ -557,6 +656,7 @@ mod tests {
         fn new(chain: Vec<Block>) -> Self {
             Self {
                 chain,
+                hook: None,
                 stale: Vec::new(),
                 fail_block: None,
                 fail_header: None,
@@ -569,7 +669,18 @@ mod tests {
         where
             T: for<'a> serde::Deserialize<'a>,
         {
+            if let Some(hook) = &self.hook {
+                hook(cmd)?;
+            }
             let response = match cmd {
+                "getmempoolentry" => {
+                    use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::{Error, RpcError};
+                    return Err(BitcoinRpcError::JsonRpc(Error::Rpc(RpcError {
+                        code: -5,
+                        message: "Transaction not in mempool".to_owned(),
+                        data: None,
+                    })));
+                }
                 "getblockhash" => {
                     json!(self.chain[args[0].as_u64().expect("height") as usize].block_hash())
                 }
@@ -1018,6 +1129,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_polls_or_wakes_and_supervises_only_configured_listeners() {
+        use tokio::sync::mpsc::unbounded_channel;
+
+        for push in [false, true] {
+            let (mut backend, _dir) = crate::tests::build_test_instance_with_tempdir(1).await;
+            let mut config = rpc_config(1, None);
+            backend.sync_interval_secs = if push { 60 } else { 1 };
+            if push {
+                config.zmq_hashblock = Some("tcp://core:1".to_owned());
+                config.zmq_rawtx = Some("tcp://core:2".to_owned());
+            }
+            let tx = genesis_block(Network::Regtest).txdata.remove(0);
+            let state = &backend.detections;
+            state
+                .lock()
+                .await
+                .scripts
+                .insert(tx.output[0].script_pubkey.clone());
+            state.lock().await.observe(&tx);
+            let (signal, mut calls) = unbounded_channel();
+            let (release, blocked) = mpsc::channel::<()>();
+            let blocked = StdMutex::new(blocked);
+            let hook: RpcHook = Arc::new(move |method| {
+                signal.send(method.to_owned()).unwrap();
+                if method == "getmempoolentry" {
+                    blocked
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(12))
+                        .unwrap();
+                }
+                Ok(())
+            });
+            let (started, mut topics) = unbounded_channel();
+            let cancel = CancellationToken::new();
+            let sync = sync_bitcoin_rpc(
+                &backend,
+                &config,
+                cancel.clone(),
+                move |_| {
+                    let mut rpc = TestRpc::new(test_chain(0));
+                    rpc.hook = Some(hook.clone());
+                    Ok(rpc)
+                },
+                move |_, topic, wake| {
+                    let started = started.clone();
+                    async move {
+                        started.send((topic, wake)).unwrap();
+                        if topic == "rawtx" {
+                            panic!("simulate listener panic");
+                        }
+                        std::future::pending().await
+                    }
+                },
+            );
+            let exercise = async {
+                assert_eq!(calls.recv().await.unwrap(), "getblockheader");
+                if push {
+                    assert_eq!(calls.recv().await.unwrap(), "getmempoolentry");
+                    let mut listeners =
+                        [topics.recv().await.unwrap(), topics.recv().await.unwrap()];
+                    listeners.sort_by_key(|(topic, _)| *topic);
+                    assert_eq!(listeners.each_ref().map(|p| p.0), ["hashblock", "rawtx"]);
+                    let mut block = zeromq::ZmqMessage::from("hashblock");
+                    block.push_back(vec![0; 32].into());
+                    for _ in 0..2 {
+                        crate::chain::zmq::handle_message(
+                            "hashblock",
+                            &block,
+                            state,
+                            &listeners[0].1,
+                        )
+                        .await;
+                        // No second cleanup while the first RPC is blocked.
+                        assert_eq!(calls.recv().await.unwrap(), "getblockheader");
+                    }
+                    assert_eq!(topics.recv().await.unwrap().0, "rawtx");
+                    assert!(calls.try_recv().is_err());
+                    release.send(()).unwrap();
+                } else {
+                    assert_eq!(calls.recv().await.unwrap(), "getblockheader");
+                    assert!(topics.try_recv().is_err());
+                }
+                cancel.cancel();
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(sync, exercise).0.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deposit_reporting_and_credit_follow_rpc_blocks_without_zmq_block_notices() {
+        use cdk_common::mint::MintQuote;
+        use cdk_common::nut00::KnownMethod;
+        use cdk_common::payment::{
+            IncomingPaymentOptions, MintPayment, OnchainIncomingPaymentOptions,
+        };
+        use cdk_common::{Amount, CurrencyUnit, PaymentMethod, QuoteId};
+
+        let (mut backend, _dir) = crate::tests::build_test_instance_with_tempdir(1).await;
+        let mut config = rpc_config(1, None);
+        config.zmq_rawtx = Some("tcp://127.0.0.1:28332".to_owned());
+        backend.chain_source = crate::ChainSource::BitcoinRpc(config);
+        backend.min_receive_amount_sat = 1000;
+        backend.num_confs = 3;
+        backend.scan_for_new_payments().await.unwrap();
+        let id = QuoteId::new();
+        let request = backend
+            .create_incoming_payment_request(IncomingPaymentOptions::Onchain(
+                OnchainIncomingPaymentOptions {
+                    quote_id: id.clone(),
+                },
+            ))
+            .await
+            .unwrap();
+        let lookup = &request.request_lookup_id;
+        assert!(backend
+            .detected_onchain_payments(
+                &cdk_common::payment::PaymentIdentifier::QuoteId(QuoteId::new()),
+                &request.request
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let mut quote = MintQuote::new(
+            Some(id),
+            request.request.clone(),
+            CurrencyUnit::Sat,
+            None,
+            1,
+            lookup.clone(),
+            None,
+            Amount::new(0, CurrencyUnit::Sat),
+            Amount::new(0, CurrencyUnit::Sat),
+            PaymentMethod::Known(KnownMethod::Onchain),
+            0,
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+        let detected = || async {
+            backend
+                .detected_onchain_payments(lookup, &request.request)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let script = bdk_wallet::bitcoin::Address::from_str(&request.request)
+            .unwrap()
+            .require_network(Network::Regtest)
+            .unwrap()
+            .script_pubkey();
+        let genesis = genesis_block(Network::Regtest);
+        let mut payment = genesis.txdata[0].clone();
+        payment.output = [1000, 999]
+            .map(|sats| TxOut {
+                script_pubkey: script.clone(),
+                value: bdk_wallet::bitcoin::Amount::from_sat(sats),
+            })
+            .to_vec();
+        let cancel = CancellationToken::new();
+        let mut replaced = payment.clone();
+        replaced.output.pop();
+        backend.detections.lock().await.observe(&replaced);
+        assert_eq!(detected().await.len(), 1);
+        let state = backend.detections.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut rpc = TestRpc::new(vec![]);
+            let token = CancellationToken::new();
+            rpc.hook = Some(Arc::new(|_| Err(std::io::Error::other("transport"))));
+            prune_mempool(&state, &rpc, &token);
+            assert_eq!(state.blocking_lock().pending.len(), 1);
+            let concurrent = state.clone();
+            rpc.hook = Some(Arc::new(move |_| {
+                let mut map = concurrent.blocking_lock();
+                map.pending.clear();
+                map.observe(&replaced);
+                Ok(())
+            }));
+            prune_mempool(&state, &rpc, &token);
+            assert_eq!(state.blocking_lock().pending.len(), 1);
+            rpc.hook = None;
+            prune_mempool(&state, &rpc, &token)
+        })
+        .await
+        .unwrap();
+        assert!(detected().await.is_empty());
+
+        backend.detections.lock().await.observe(&payment);
+        assert!(backend
+            .wallet_with_db
+            .lock()
+            .await
+            .wallet
+            .get_tx(payment.compute_txid())
+            .is_none());
+        let mut chain = vec![genesis];
+        let mut events = backend.payment_sender.subscribe();
+        for depth in 0..=4 {
+            if depth > 0 {
+                let mut block = next_block(chain.last().unwrap(), depth);
+                if depth == 1 {
+                    block.txdata.push(payment.clone());
+                    block.header.merkle_root = block.compute_merkle_root().unwrap();
+                }
+                chain.push(block);
+                sync_rpc_once(
+                    &backend.wallet_with_db,
+                    Arc::new(TestRpc::new(chain.clone())),
+                    1,
+                    500,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                backend.run_reconciliation().await;
+                // Core can re-announce a transaction as part of a block.
+                backend.detections.lock().await.observe(&payment);
+                assert!(backend.detections.lock().await.pending.is_empty());
+            }
+            let outputs = detected().await;
+            assert_eq!(outputs.len(), 2);
+            for (vout, output) in outputs.iter().enumerate() {
+                assert_eq!(
+                    output.outpoint,
+                    format!("{}:{vout}", payment.compute_txid())
+                );
+                assert_eq!(output.amount.value(), 1000 - vout as u64);
+                assert_eq!(output.confirmations, depth);
+                assert_eq!(output.eligible, vout == 0);
+            }
+            let status = backend.check_incoming_payment_status(lookup).await.unwrap();
+            assert_eq!(status.len(), usize::from(depth >= 3));
+            if depth == 3 {
+                let cdk_common::payment::Event::PaymentReceived(received) =
+                    events.try_recv().unwrap()
+                else {
+                    panic!("unexpected event")
+                };
+                assert_eq!(status[0].payment_id, received.payment_id);
+                quote
+                    .add_payment(received.payment_amount, received.payment_id, None)
+                    .unwrap();
+            }
+            assert!(events.try_recv().is_err());
+            assert_eq!(
+                quote.amount_paid().value(),
+                if depth < 3 { 0 } else { 1000 }
+            );
+        }
+
+        let mut replacement = TestRpc::new(vec![chain[0].clone(), next_block(&chain[0], 42)]);
+        replacement.stale = chain;
+        sync_rpc_once(
+            &backend.wallet_with_db,
+            Arc::new(replacement),
+            1,
+            500,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        backend.scan_for_new_payments().await.unwrap();
+        let disconnected = detected().await;
+        assert_eq!(disconnected.len(), 2);
+        assert!(disconnected.iter().all(|p| p.confirmations == 0));
+    }
+
+    #[tokio::test]
     async fn rpc_sync_replays_payments_below_previous_tip_after_reorg() {
         let wallet = test_wallet();
         let genesis = genesis_block(Network::Regtest);
@@ -1336,7 +1720,32 @@ mod tests {
             user: "user".to_string(),
             password: "password".to_string(),
             wallet_rescan_from_height,
+            zmq_rawtx: None,
+            zmq_hashblock: None,
         }
+    }
+
+    #[test]
+    fn validate_zmq_endpoints() {
+        for endpoint in [
+            "ipc:///tmp/foo",
+            "tcp://*:0",
+            "tcp://bad host:12",
+            "tcp://core",
+            "tcp://host:65536",
+        ] {
+            let mut config = rpc_config(1, None);
+            config.zmq_hashblock = Some(endpoint.to_owned());
+            assert!(crate::ChainSource::BitcoinRpc(config.clone())
+                .validate()
+                .is_err());
+            config.zmq_rawtx = config.zmq_hashblock.take();
+            assert!(crate::ChainSource::BitcoinRpc(config).validate().is_err());
+        }
+        let mut config = rpc_config(1, None);
+        config.zmq_rawtx = Some("tcp://core:28332".to_owned());
+        config.zmq_hashblock = Some("tcp://[::1]:28333".to_owned());
+        crate::ChainSource::BitcoinRpc(config).validate().unwrap();
     }
 
     #[test]

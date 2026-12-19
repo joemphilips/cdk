@@ -523,6 +523,12 @@ mod tests {
     #[test]
     fn notification_payload_onchain_mint_roundtrip() {
         let resp: MintQuoteOnchainResponse<String> = MintQuoteOnchainResponse {
+            payments: Some(vec![crate::nuts::OnchainPayment {
+                outpoint: format!("{}:0", "a".repeat(64)),
+                amount: Amount::from(500),
+                confirmations: 1,
+                eligible: false,
+            }]),
             quote: "abc".to_string(),
             request: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
             unit: CurrencyUnit::Sat,

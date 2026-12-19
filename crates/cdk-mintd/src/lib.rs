@@ -3540,7 +3540,9 @@ engine = "sqlite"
 
     #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Bootstrap reads the process environment across awaits.
     async fn existing_mint_import_verifies_keysets_instead_of_legacy_pubkey() {
+        let _env_lock = test_utils::env_lock();
         #[cfg(feature = "sqlcipher")]
         let password = Some("test-password".to_string());
         #[cfg(not(feature = "sqlcipher"))]
@@ -3654,7 +3656,9 @@ engine = "sqlite"
 
     #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Bootstrap reads the process environment across awaits.
     async fn database_configuration_public_api_round_trip() {
+        let _env_lock = test_utils::env_lock();
         let work_dir = crate::test_utils::unique_temp_path("cdk_mintd_public_config_api");
         fs::create_dir_all(&work_dir).expect("create work dir");
         let secret_path = work_dir.join("mnemonic.secret");
@@ -3730,7 +3734,9 @@ engine = "sqlite"
 
     #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Bootstrap reads the process environment across awaits.
     async fn existing_mint_initialization_rejects_empty_database_with_matching_mnemonic() {
+        let _env_lock = test_utils::env_lock();
         let work_dir = crate::test_utils::unique_temp_path("cdk_mintd_empty_existing_init");
         fs::create_dir_all(&work_dir).expect("create work dir");
         let secret_path = work_dir.join("mnemonic.secret");
@@ -3763,7 +3769,9 @@ engine = "sqlite"
 
     #[cfg(all(feature = "sqlite", feature = "fakewallet"))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Bootstrap reads the process environment across awaits.
     async fn initialization_mode_distinguishes_existing_mint_state() {
+        let _env_lock = test_utils::env_lock();
         let work_dir = crate::test_utils::unique_temp_path("cdk_mintd_existing_init");
         fs::create_dir_all(&work_dir).expect("create work dir");
         let seed = "legacy";
@@ -3823,7 +3831,9 @@ engine = "sqlite"
 
     #[cfg(all(feature = "sqlite", feature = "bdk"))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Bootstrap reads the process environment across awaits.
     async fn existing_mint_requires_explicit_new_bdk_wallet_intent() {
+        let _env_lock = test_utils::env_lock();
         let work_dir = crate::test_utils::unique_temp_path("cdk_mintd_existing_bdk_init");
         fs::create_dir_all(&work_dir).expect("create work dir");
         let secret_path = work_dir.join("mnemonic.secret");

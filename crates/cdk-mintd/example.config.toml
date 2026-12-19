@@ -203,6 +203,13 @@ unit = "sat"
 # # Fresh wallets start at the current tip by default. When restoring a
 # # mnemonic, set its known birthday height to scan historical blocks.
 # # wallet_rescan_from_height = 850000
+# sync_interval_secs = 10  # Default for Bitcoin RPC. Esplora and Electrum default to 30.
+# # Both ZMQ endpoints must come from the same trusted bitcoind as RPC,
+# # on loopback or a private network. Never use a shared or remote relay.
+# # Optional push notifications can be enabled with
+# # -zmqpubrawtx=tcp://127.0.0.1:28332 -zmqpubhashblock=tcp://127.0.0.1:28333
+# zmq_rawtx = "tcp://127.0.0.1:28332"
+# zmq_hashblock = "tcp://127.0.0.1:28333"
 #
 # # Esplora configuration (when chain_source_type = "esplora")
 # # esplora_url = "https://mutinynet.com/api"

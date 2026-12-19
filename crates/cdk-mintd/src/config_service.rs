@@ -1058,6 +1058,8 @@ mod tests {
             user: "user".to_string(),
             password: "password".to_string(),
             wallet_rescan_from_height: None,
+            zmq_rawtx: None,
+            zmq_hashblock: None,
         });
         for _ in 0..2 {
             assert_eq!(

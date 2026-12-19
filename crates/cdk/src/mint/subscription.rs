@@ -136,13 +136,17 @@ impl MintPubSubSpec {
                                 }
                                 Err(_) => continue,
                             },
-                            NotificationId::MintQuoteOnchain(_) => match mint_quote.try_into() {
-                                Ok(response) => {
-                                    let response: MintQuoteOnchainResponse<QuoteId> = response;
-                                    response.into()
+                            NotificationId::MintQuoteOnchain(_) => {
+                                match Mint::onchain_quote_response(
+                                    &self.payment_processors,
+                                    mint_quote,
+                                )
+                                .await
+                                {
+                                    Ok(response) => response.into(),
+                                    Err(_) => continue,
                                 }
-                                Err(_) => continue,
-                            },
+                            }
                             _ => continue,
                         };
 

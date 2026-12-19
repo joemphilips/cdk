@@ -1384,6 +1384,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "zeromq",
 ]
 
 [[package]]
@@ -7175,6 +7176,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "saa"
+version = "5.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dccddaf2c6e900112434038ebc36130d4d8c03c1bc7ecab394f6912b6ef32940"
+
+[[package]]
 name = "safelog"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7223,6 +7230,16 @@ checksum = "2ed72fbaf78e6f2d41744923916966c4fbe3d7c74e3037a8ee482f1115572603"
 dependencies = [
  "lazy_static",
  "regex",
+]
+
+[[package]]
+name = "scc"
+version = "3.9.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fe5d19bbaf51efb574382660134222aae37c9038fe4644ba78f22b2f209131"
+dependencies = [
+ "saa",
+ "sdd",
 ]
 
 [[package]]
@@ -7307,6 +7324,12 @@ dependencies = [
  "salsa20 0.11.0",
  "sha2 0.11.0",
 ]
+
+[[package]]
+name = "sdd"
+version = "4.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7be8d42faa815a856139cb8c0f636cfbf4ac19009e0e5da9a878f8c384848d1"
 
 [[package]]
 name = "sec1"
@@ -10814,6 +10837,30 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zeromq"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efb2c254fd8f366755335c9e43b865f8484fe3bd717d65ffe7c3f28852863030"
+dependencies = [
+ "async-trait",
+ "asynchronous-codec",
+ "bytes",
+ "crossbeam-queue",
+ "futures",
+ "log",
+ "num-traits",
+ "once_cell",
+ "parking_lot",
+ "rand 0.9.5",
+ "regex",
+ "scc",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

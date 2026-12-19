@@ -190,6 +190,7 @@ pub struct CdkBdk {
     pub(crate) signers: [SignersContainer; 2],
     pub(crate) chain_source: ChainSource,
     pub(crate) storage: BdkStorage,
+    pub(crate) detections: Arc<Mutex<receive::service::Detections>>,
     pub(crate) network: Network,
     /// Batch processor configuration
     pub(crate) batch_config: BatchConfig,
@@ -476,6 +477,7 @@ impl CdkBdk {
             signers,
             chain_source,
             storage: BdkStorage::new(kv_store),
+            detections: Default::default(),
             network,
             batch_config,
             batch_notify: Arc::new(Notify::new()),
@@ -872,6 +874,14 @@ impl MintPayment for CdkBdk {
                     .track_receive_address(&candidate, &quote_id_string)
                     .await?
                 {
+                    #[cfg(feature = "bitcoin-rpc")]
+                    if self.tracks_mempool() {
+                        self.detections
+                            .lock()
+                            .await
+                            .scripts
+                            .insert(address.address.script_pubkey());
+                    }
                     break 'reserve_address candidate;
                 }
 
@@ -910,6 +920,14 @@ impl MintPayment for CdkBdk {
         };
 
         Ok(Box::pin(stream))
+    }
+
+    async fn detected_onchain_payments(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+        request: &str,
+    ) -> Result<Option<Vec<cdk_common::payment::DetectedOnchainPayment>>, Self::Err> {
+        Ok(self.detected_outputs(payment_identifier, request).await?)
     }
 
     async fn check_incoming_payment_status(
@@ -1178,7 +1196,7 @@ mod tests {
             .0
     }
 
-    async fn build_test_instance_with_tempdir(
+    pub(crate) async fn build_test_instance_with_tempdir(
         shutdown_timeout_secs: u64,
     ) -> (CdkBdk, tempfile::TempDir) {
         build_test_instance_with_config(shutdown_timeout_secs, None, 60)

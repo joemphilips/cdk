@@ -27,6 +27,19 @@ pub struct MintQuoteOnchainRequest {
     pub pubkey: PublicKey,
 }
 
+/// An observed output to the quote address. Only `amount_paid` authorizes issuance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnchainPayment {
+    /// Transaction ID and output index, separated by a colon.
+    pub outpoint: String,
+    /// Output value in the quote unit.
+    pub amount: Amount,
+    /// Current depth, or zero for a mempool observation.
+    pub confirmations: u32,
+    /// Whether the output meets the minimum, independent of depth and expiry.
+    pub eligible: bool,
+}
+
 /// Mint quote onchain response
 ///
 /// Response containing the onchain quote details.
@@ -58,6 +71,9 @@ pub struct MintQuoteOnchainResponse<Q> {
     /// Unix timestamp indicating when the quote was last updated
     #[serde(default)]
     pub updated_at: u64,
+    /// Detected outputs, omitted when the backend cannot report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payments: Option<Vec<OnchainPayment>>,
 }
 
 impl<Q: ToString> MintQuoteOnchainResponse<Q> {
@@ -73,6 +89,7 @@ impl<Q: ToString> MintQuoteOnchainResponse<Q> {
             amount_paid: self.amount_paid,
             amount_issued: self.amount_issued,
             updated_at: self.updated_at,
+            payments: self.payments.clone(),
         }
     }
 }
@@ -90,6 +107,7 @@ impl From<MintQuoteOnchainResponse<QuoteId>> for MintQuoteOnchainResponse<String
             amount_paid: value.amount_paid,
             amount_issued: value.amount_issued,
             updated_at: value.updated_at,
+            payments: value.payments,
         }
     }
 }
@@ -384,6 +402,11 @@ mod tests {
 
         let deserialized: MintQuoteOnchainResponse<String> = serde_json::from_str(encoded).unwrap();
         assert_eq!(deserialized.quote, "DSGLX9kevM...");
+        assert!(deserialized.payments.is_none());
+        assert!(serde_json::to_value(&deserialized)
+            .unwrap()
+            .get("payments")
+            .is_none());
         assert_eq!(deserialized.amount_paid, Amount::from(100000));
     }
 
@@ -414,6 +437,12 @@ mod tests {
         use crate::Amount;
 
         let response: MintQuoteOnchainResponse<String> = MintQuoteOnchainResponse {
+            payments: Some(vec![OnchainPayment {
+                outpoint: format!("{}:0", "a".repeat(64)),
+                amount: Amount::from(1234),
+                confirmations: 0,
+                eligible: true,
+            }]),
             quote: "DSGLX9kevM...".to_string(),
             request: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".to_string(),
             unit: CurrencyUnit::Sat,
@@ -430,6 +459,16 @@ mod tests {
 
         let string_id_response = response.to_string_id();
         assert_eq!(string_id_response.quote, "DSGLX9kevM...");
+        assert_eq!(string_id_response.payments, response.payments);
+        #[derive(Deserialize)]
+        struct LegacyQuote {
+            quote: String,
+            amount_paid: Amount,
+        }
+        let legacy: LegacyQuote =
+            serde_json::from_value(serde_json::to_value(response).unwrap()).unwrap();
+        assert_eq!(legacy.quote, string_id_response.quote);
+        assert_eq!(legacy.amount_paid, string_id_response.amount_paid);
     }
 
     #[test]

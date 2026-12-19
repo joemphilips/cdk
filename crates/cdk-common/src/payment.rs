@@ -436,6 +436,19 @@ impl OutgoingPaymentOptions {
     }
 }
 
+/// Informational on-chain output, independent of finalized payments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedOnchainPayment {
+    /// Transaction ID and output index.
+    pub outpoint: String,
+    /// Value in the backend's unit.
+    pub amount: Amount<CurrencyUnit>,
+    /// Current block depth, zero in the mempool.
+    pub confirmations: u32,
+    /// Whether the output meets the receive minimum.
+    pub eligible: bool,
+}
+
 /// Mint payment trait
 #[async_trait]
 pub trait MintPayment {
@@ -497,6 +510,15 @@ pub trait MintPayment {
         &self,
         payment_identifier: &PaymentIdentifier,
     ) -> Result<Vec<WaitPaymentResponse>, Self::Err>;
+
+    /// Report observed outputs without changing the request's payment status.
+    async fn detected_onchain_payments(
+        &self,
+        _payment_identifier: &PaymentIdentifier,
+        _request: &str,
+    ) -> Result<Option<Vec<DetectedOnchainPayment>>, Self::Err> {
+        Ok(None)
+    }
 
     /// Release the backend state of an incoming payment request that expired
     /// without a payment. The mint calls this after it deletes the quote.
@@ -887,6 +909,16 @@ where
         metrics.record(result.is_ok());
 
         result
+    }
+
+    async fn detected_onchain_payments(
+        &self,
+        payment_identifier: &PaymentIdentifier,
+        request: &str,
+    ) -> Result<Option<Vec<DetectedOnchainPayment>>, Self::Err> {
+        self.inner
+            .detected_onchain_payments(payment_identifier, request)
+            .await
     }
 
     async fn release_incoming_payment_request(

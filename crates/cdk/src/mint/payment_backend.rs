@@ -6,7 +6,7 @@ use cdk_common::database::DynMintDatabase;
 use cdk_common::mint::MintQuote;
 use cdk_common::payment::{DynMintPayment, WaitPaymentResponse};
 use cdk_common::util::unix_time;
-use cdk_common::MintQuoteState;
+use cdk_common::{MintQuoteOnchainResponse, MintQuoteState, OnchainPayment, QuoteId};
 use tracing::instrument;
 
 use super::subscription::PubSubManager;
@@ -17,6 +17,41 @@ use crate::Error;
 pub(super) const MINT_QUOTE_PAYMENT_CHECK_INTERVAL_SECS: u64 = 10;
 
 impl Mint {
+    // Keep observations outside the accounting throttle. Even a unit conversion
+    // failure must leave the ordinary quote usable.
+    pub(super) async fn onchain_quote_response(
+        processors: &HashMap<PaymentProcessorKey, DynMintPayment>,
+        quote: MintQuote,
+    ) -> Result<MintQuoteOnchainResponse<QuoteId>, Error> {
+        let key = PaymentProcessorKey::new(quote.unit.clone(), quote.payment_method.clone());
+        let id = quote.request_lookup_id.clone();
+        let mut response: MintQuoteOnchainResponse<_> = quote.try_into()?;
+        if let Some(backend) = processors.get(&key) {
+            match backend
+                .detected_onchain_payments(&id, &response.request)
+                .await
+            {
+                Ok(Some(outputs)) => {
+                    response.payments = outputs
+                        .into_iter()
+                        .take(50)
+                        .map(|output| {
+                            Some(OnchainPayment {
+                                outpoint: output.outpoint,
+                                amount: output.amount.convert_to(&response.unit).ok()?.into(),
+                                confirmations: output.confirmations,
+                                eligible: output.eligible,
+                            })
+                        })
+                        .collect();
+                }
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "Could not report onchain payments"),
+            }
+        }
+        Ok(response)
+    }
+
     /// Static implementation of check_mint_quote_paid to avoid circular dependency to the Mint
     pub(crate) async fn check_mint_quote_payments(
         localstore: DynMintDatabase,

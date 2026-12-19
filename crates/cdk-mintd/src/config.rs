@@ -424,6 +424,10 @@ pub struct Bdk {
     /// restoring from a mnemonic to rescan from a known height. Existing
     /// wallets are not rewound.
     pub wallet_rescan_from_height: Option<u32>,
+    /// Optional Bitcoin Core ZMQ rawtx endpoint (tcp://host:port).
+    pub zmq_rawtx: Option<String>,
+    /// Optional Bitcoin Core ZMQ hashblock endpoint (tcp://host:port).
+    pub zmq_hashblock: Option<String>,
     /// BIP-39 mnemonic for the BDK wallet
     pub mnemonic: Option<String>,
     /// Batch processor configuration
@@ -443,9 +447,8 @@ pub struct Bdk {
     /// Minimum send amount in sats
     #[serde(default = "default_bdk_min_send_amount_sat")]
     pub min_send_amount_sat: u64,
-    /// Wallet sync interval in seconds
-    #[serde(default = "default_bdk_sync_interval_secs")]
-    pub sync_interval_secs: u64,
+    /// Override the chain source's wallet sync interval in seconds.
+    pub sync_interval_secs: Option<u64>,
 }
 
 #[cfg(feature = "bdk")]
@@ -498,12 +501,14 @@ impl Default for Bdk {
             bitcoind_rpc_user: None,
             bitcoind_rpc_password: None,
             wallet_rescan_from_height: None,
+            zmq_rawtx: None,
+            zmq_hashblock: None,
             mnemonic: None,
             batch_config: BatchConfig::default(),
             num_confs: default_bdk_num_confs(),
             min_receive_amount_sat: default_bdk_min_receive_amount_sat(),
             min_send_amount_sat: default_bdk_min_send_amount_sat(),
-            sync_interval_secs: default_bdk_sync_interval_secs(),
+            sync_interval_secs: None,
         }
     }
 }
@@ -548,11 +553,6 @@ fn default_bdk_min_receive_amount_sat() -> u64 {
 #[cfg(feature = "bdk")]
 fn default_bdk_min_send_amount_sat() -> u64 {
     546
-}
-
-#[cfg(feature = "bdk")]
-fn default_bdk_sync_interval_secs() -> u64 {
-    30
 }
 
 #[cfg(feature = "bdk")]
@@ -1849,6 +1849,9 @@ listen_por = 8085
         std::env::remove_var(crate::env_vars::BDK_ELECTRUM_URL_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_ELECTRUM_BATCH_SIZE_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_WALLET_RESCAN_FROM_HEIGHT_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_ZMQ_RAWTX_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_ZMQ_HASHBLOCK_ENV_VAR);
+        std::env::remove_var(crate::env_vars::BDK_SYNC_INTERVAL_SECS_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_MIN_SEND_AMOUNT_SAT_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_TARGET_BLOCK_TIME_SECS_ENV_VAR);
         std::env::remove_var(crate::env_vars::BDK_FEE_OPTIONS_ENV_VAR);
@@ -2246,6 +2249,17 @@ min_send_amount_sat = 1200
             "850000",
         );
 
+        std::env::set_var(crate::env_vars::BDK_ZMQ_RAWTX_ENV_VAR, "tcp://core:1");
+        std::env::set_var(crate::env_vars::BDK_ZMQ_HASHBLOCK_ENV_VAR, "tcp://core:2");
+        std::env::set_var(crate::env_vars::BDK_SYNC_INTERVAL_SECS_ENV_VAR, "9");
+        let bdk = Bdk {
+            sync_interval_secs: Some(22),
+            ..Default::default()
+        }
+        .from_env();
+        assert_eq!(bdk.zmq_rawtx.as_deref(), Some("tcp://core:1"));
+        assert_eq!(bdk.zmq_hashblock.as_deref(), Some("tcp://core:2"));
+        assert_eq!(bdk.sync_interval_secs, Some(9));
         let mut settings = Settings::default();
         settings.from_env().expect("Failed to apply env vars");
 

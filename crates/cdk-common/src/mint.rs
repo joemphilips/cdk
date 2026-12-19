@@ -1242,6 +1242,7 @@ impl TryFrom<MintQuote> for MintQuoteOnchainResponse<QuoteId> {
             request: quote.request.clone(),
             unit: quote.unit.clone(),
             method: PaymentMethod::Known(cashu::nuts::nut00::KnownMethod::Onchain),
+            payments: None,
             expiry: (quote.expiry != 0).then_some(quote.expiry),
             pubkey: quote.pubkey.ok_or(crate::error::Error::MissingPubkey)?,
             amount_paid: quote.amount_paid().into(),
