@@ -8,13 +8,15 @@ use anyhow::Result;
 use auth::create_auth_router;
 #[cfg(feature = "conditional-tokens")]
 use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
 use axum::middleware::from_fn;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use cache::HttpCache;
 use cdk::mint::Mint;
 use router_handlers::*;
+use tracing::Instrument;
 
 mod metrics;
 
@@ -86,6 +88,20 @@ async fn cors_middleware(
     );
 
     response
+}
+
+/// Completes a request when its client goes away.
+///
+/// The server drops the future of a request when its connection ends. A swap, a
+/// redemption or a melt can be between two database transactions then, and its
+/// inputs stay pending until the next start of the mint.
+async fn complete_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    tokio::spawn(next.run(req).in_current_span())
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Create mint [`Router`] with required endpoints for cashu mint with a custom
@@ -190,6 +206,7 @@ pub async fn create_mint_router_with_custom_cache(
         metrics::global_metrics_middleware,
     ));
     let mint_router = mint_router
+        .layer(from_fn(complete_middleware))
         .layer(from_fn(cors_middleware))
         .with_state(state);
 
@@ -203,3 +220,7 @@ mod pagination_tests;
 
 #[cfg(all(test, feature = "conditional-tokens"))]
 mod pagination_test_database;
+
+#[cfg(test)]
+#[cfg(feature = "conditional-tokens")]
+mod dropped_request_tests;
