@@ -42,7 +42,7 @@ mod tests;
 ///   adds output blinded messages, and persists saga state for crash recovery
 /// - **Signing (sign_outputs)**: Non-transactional cryptographic operation
 /// - **TX2 (finalize)**: Atomically adds signatures to outputs, marks inputs as spent,
-///   and deletes saga state (best-effort, will be cleaned up on recovery if this fails)
+///   and deletes saga state
 ///
 /// Saga state persistence is atomic with swap state changes, ensuring consistency
 /// for crash recovery scenarios.
@@ -348,7 +348,7 @@ impl SwapSaga<'_, Signed> {
     /// Within a single database transaction:
     /// 1. Adds the blind signatures to the output blinded messages
     /// 2. Updates input proof states from Pending to Spent
-    /// 3. Deletes saga state (best-effort, won't fail swap if this fails)
+    /// 3. Deletes saga state
     /// 4. Publishes proof state changes via pubsub
     /// 5. Clears all registered compensations (swap successfully completed)
     ///
@@ -361,9 +361,7 @@ impl SwapSaga<'_, Signed> {
     /// # Success
     ///
     /// On success, compensations are cleared and the swap is complete. The client
-    /// can now use the returned signatures to construct valid proofs. If saga state
-    /// deletion fails, a warning is logged but the swap still succeeds (orphaned
-    /// saga state will be cleaned up on next recovery).
+    /// can now use the returned signatures to construct valid proofs.
     ///
     /// # Errors
     ///
@@ -403,15 +401,12 @@ impl SwapSaga<'_, Signed> {
             return Err(err);
         }
 
-        // Delete saga - swap completed successfully (best-effort, atomic with TX2)
-        // Don't fail the swap if saga deletion fails - orphaned saga will be
-        // cleaned up on next recovery
-        if let Err(e) = tx.delete_saga(&self.operation_id).await {
-            tracing::warn!(
-                "Failed to delete saga in finalize (will be cleaned up on recovery): {}",
-                e
-            );
-            // Don't rollback - swap succeeded, orphaned saga is harmless
+        // After a failed statement, PostgreSQL saves nothing at the commit and
+        // reports no error. The signatures must not go out then.
+        if let Err(err) = tx.delete_saga(&self.operation_id).await {
+            tx.rollback().await?;
+            self.compensate_all().await?;
+            return Err(err.into());
         }
 
         tx.commit().await?;

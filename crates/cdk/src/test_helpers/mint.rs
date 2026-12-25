@@ -74,8 +74,11 @@ pub(crate) fn should_fail_for(operation: &str) -> bool {
 /// }
 /// ```
 pub async fn create_test_mint() -> Result<Mint, Error> {
-    let db = Arc::new(cdk_sqlite::mint::memory::empty().await?);
+    create_test_mint_with(Arc::new(cdk_sqlite::mint::memory::empty().await?)).await
+}
 
+/// Creates and starts the test mint with its own database.
+pub async fn create_test_mint_with(db: Arc<cdk_sqlite::MintSqliteDatabase>) -> Result<Mint, Error> {
     let mut mint_builder = MintBuilder::new(db.clone());
 
     let fee_reserve = FeeReserve {
