@@ -251,8 +251,8 @@ impl Mint {
             .await?
             .ok_or(Error::ConditionNotFound)?;
 
-        // 3. This version supports root-level conditional keysets only; redemption
-        // outputs must use regular keysets in the same unit.
+        // 3. The outputs of a root redemption must use regular keysets in the
+        // same unit.
         let output_keyset_ids: HashSet<_> = outputs.iter().map(|o| o.keyset_id).collect();
         for oid in &output_keyset_ids {
             let keyset_info = self.get_keyset_info(oid).ok_or(Error::UnknownKeySet)?;
@@ -374,15 +374,16 @@ impl Mint {
         self.redeem_payout(my_payout, inputs, outputs).await
     }
 
-    /// Spend `inputs` and sign `outputs` of at most `my_payout` less the input
-    /// fee, through the unbalanced swap saga.
+    /// Spend `inputs` and sign `outputs` of exactly `my_payout` less the input
+    /// fee, through the unbalanced swap saga. A smaller sum is refused, so that a
+    /// client that computes another payout does not lose the difference.
     async fn redeem_payout(
         &self,
         my_payout: u64,
         inputs: &cdk_common::Proofs,
         outputs: &[cdk_common::nuts::nut00::BlindedMessage],
     ) -> Result<RedeemOutcomeResponse, Error> {
-        // Balance check: output_amount <= my_payout (fees handled by swap saga)
+        // Balance check: output_amount == my_payout - fee
         let output_amount: u64 = outputs
             .iter()
             .try_fold(0u64, |sum, output| {
@@ -392,7 +393,7 @@ impl Mint {
         let fee_breakdown = self.get_proofs_fee(inputs).await?;
         let fee: u64 = fee_breakdown.total.into();
 
-        if my_payout < fee || output_amount > (my_payout - fee) {
+        if my_payout.checked_sub(fee) != Some(output_amount) {
             return Err(Error::TransactionUnbalanced(my_payout, output_amount, fee));
         }
 

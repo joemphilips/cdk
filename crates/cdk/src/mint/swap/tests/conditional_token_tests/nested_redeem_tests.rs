@@ -47,20 +47,21 @@ async fn assert_payout(mint: &Mint, nested: Id, amount: u64, keyset: Id, payout:
 }
 
 /// Redeem `inputs` into `keyset` and check that the payout is exactly
-/// `payout`: outputs of `payout` are rejected and spend nothing, because
-/// outputs of `payout - FEE` are signed next for the same inputs, which are
-/// then spent.
+/// `payout`: outputs of one unit more or one unit less than `payout - FEE`
+/// are rejected and spend nothing, because outputs of `payout - FEE` are
+/// signed next for the same inputs, which are then spent.
 async fn assert_payout_of(mint: &Mint, inputs: Proofs, keyset: Id, payout: u64) -> Proofs {
-    let error = redeem(mint, inputs.clone(), keyset, payout)
-        .await
-        .unwrap_err();
-    assert_eq!(code(error), ErrorCode::TransactionUnbalanced);
-    let proofs = redeem(mint, inputs.clone(), keyset, payout - FEE)
-        .await
-        .unwrap();
-    assert_eq!(proofs.total_amount().unwrap(), Amount::from(payout - FEE));
+    let exact = payout - FEE;
+    for amount in [exact + 1, exact - 1] {
+        let error = redeem(mint, inputs.clone(), keyset, amount)
+            .await
+            .unwrap_err();
+        assert_eq!(code(error), ErrorCode::TransactionUnbalanced);
+    }
+    let proofs = redeem(mint, inputs.clone(), keyset, exact).await.unwrap();
+    assert_eq!(proofs.total_amount().unwrap(), Amount::from(exact));
     assert!(matches!(
-        redeem(mint, inputs, keyset, 1).await,
+        redeem(mint, inputs, keyset, exact).await,
         Err(Error::TokenAlreadySpent)
     ));
     proofs

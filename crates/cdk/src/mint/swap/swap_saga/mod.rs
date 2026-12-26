@@ -123,7 +123,7 @@ impl<'a> SwapSaga<'a, Initial> {
     /// # What This Does
     ///
     /// Within a single database transaction:
-    /// 1. Verifies the swap is balanced (input amount >= output amount + fees)
+    /// 1. Verifies the swap is balanced (input amount == output amount + fees)
     /// 2. Adds input proofs to the database
     /// 3. Updates input proof states from Unspent to Pending
     /// 4. Adds output blinded messages to the database
@@ -158,10 +158,11 @@ impl<'a> SwapSaga<'a, Initial> {
         .await
     }
 
-    /// Sets up a swap without balanced verification (for CTF split/merge).
+    /// Sets up a swap without balanced verification (for CTF split/merge and
+    /// for numeric and nested redemptions).
     ///
     /// This is identical to `setup_swap` except it skips the balance check.
-    /// The caller (split/merge logic) is responsible for its own balance validation.
+    /// The caller is responsible for its own balance validation.
     #[cfg(feature = "conditional-tokens")]
     #[instrument(skip_all)]
     pub async fn setup_swap_unbalanced(

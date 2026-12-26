@@ -466,7 +466,8 @@ pub struct RedeemOutcomeRequest {
     /// Input proofs from a single conditional keyset. The mint pays from its
     /// recorded result and ignores an oracle witness.
     pub inputs: Proofs,
-    /// Output blinded messages using a regular keyset
+    /// Output blinded messages of one keyset: the regular keyset, or for a
+    /// nested keyset also a keyset of the components that stay
     pub outputs: Vec<BlindedMessage>,
 }
 

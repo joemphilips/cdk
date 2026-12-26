@@ -651,13 +651,17 @@ async fn test_d2_numeric_request_aggregation_and_separate_floors() {
                 Amount::ZERO
             );
             let ys = group.to_vec().ys().unwrap();
-            if !aggregate {
-                let mut overpay = redemption(&mint, group.to_vec(), Some(&witness));
-                overpay.outputs =
-                    create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(2)).0;
+            // One unit more than the payout is refused, and also one unit
+            // less. For a payout of 1, one unit less is a request without
+            // outputs, which another check refuses.
+            let refused: &[u64] = if aggregate { &[4, 2] } else { &[2] };
+            for amount in refused.iter().copied() {
+                let mut request = redemption(&mint, group.to_vec(), Some(&witness));
+                request.outputs =
+                    create_premint(&mint, get_regular_keyset_id(&mint), Amount::from(amount)).0;
                 assert!(matches!(
-                    mint.process_redeem_outcome(overpay).await,
-                    Err(Error::TransactionUnbalanced(1, 2, 0))
+                    mint.process_redeem_outcome(request).await,
+                    Err(Error::TransactionUnbalanced(p, o, 0)) if (p, o) == (payout, amount)
                 ));
                 assert!(mint
                     .localstore()

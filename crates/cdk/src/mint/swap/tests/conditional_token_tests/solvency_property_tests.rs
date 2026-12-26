@@ -225,18 +225,14 @@ impl Model {
                 let keysets = &keysets(&inputs) | &keysets(&outputs);
                 valid && keysets.len() == 1 && out > 0 && total == out + fee
             }
-            // A winning enum root token is a swap at its face. Any other
-            // payout is a ceiling for the outputs (NUT-CTF-numeric).
+            // The outputs are exactly the payout less the fee, also for a
+            // numeric payout (NUT-CTF-numeric).
             RootRedemption | NestedRedemption => {
                 let (input, output) = (one(keysets(&inputs)), one(keysets(&outputs)));
                 let (Some(input), Some(output)) = (input, output) else {
                     return false;
                 };
-                let root = self.keysets.get(&input).map(|k| &k.components[..]);
-                let face = matches!(root, Some([(c, _)]) if *c != NUMERIC);
-                let paid = |(paid, _): (u64, bool)| {
-                    paid > 0 && paid >= fee && (out == paid - fee || !face && out < paid - fee)
-                };
+                let paid = |(paid, _): (u64, bool)| paid > 0 && paid == out + fee;
                 valid && self.payout(&input, &output, total).is_some_and(paid)
             }
             _ => valid && self.conversion(r, fee),
@@ -416,9 +412,8 @@ struct Run {
     spent: Proofs,
     /// Paid quotes: ID, amount, and whether the quote issued.
     quotes: Vec<(String, u64, bool)>,
-    /// The collateral deposited `D`, and what the mint keeps from accepted
-    /// requests, by keyset: the input fees, and the part of a payout that a
-    /// redemption did not claim.
+    /// The collateral deposited `D`, and the input fees that the mint keeps
+    /// from accepted requests, by keyset.
     deposited: u64,
     kept: BTreeMap<Id, u64>,
     /// Accepted redemptions whose payout rounded down.
@@ -669,9 +664,9 @@ impl Run {
 
     /// Tokens of a held root or nested keyset, mostly one that pays, into the
     /// keyset of the components without a result, as a wallet redeems. Half
-    /// of the requests then get one change: one unit more, a component
-    /// without a result removed as well, another output keyset, or another
-    /// amount.
+    /// of the requests then get one change: one unit more or less, a
+    /// component without a result removed as well, another output keyset, or
+    /// another amount.
     fn draw_redemption(&mut self, kind: Kind) -> Request {
         let (any, nested) = (self.rng.gen_bool(0.2), kind == NestedRedemption);
         let model = &self.model;
@@ -696,8 +691,9 @@ impl Run {
         let mut kept = kept(&input);
         let inputs = self.some(&input, 4);
         // 0: without a component that has no result; 1: any output keyset;
-        // 2: the input keyset; 3: one unit more; 4: any amount; 5: no change.
-        let change = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 3, 3, 3, 3, 0, 0, 0, 1, 2, 4];
+        // 2: the input keyset; 3: one unit more; 4: any amount; 5: no change;
+        // 6: one unit less.
+        let change = [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 3, 3, 6, 6, 0, 0, 0, 1, 2, 4];
         let change = change[self.rng.gen_range(0..change.len())];
         if change == 0 && !kept.is_empty() {
             // Remove a component without a result.
@@ -714,6 +710,7 @@ impl Run {
         let amount = match change {
             3 => claim + 1,
             4 => self.rng.gen_range(1..=total),
+            6 => claim.saturating_sub(1).max(1),
             _ => claim.max(1),
         };
         let nested = self.model.keysets[&input].components.len() > 1;
@@ -1068,9 +1065,9 @@ impl Run {
             Swap => (input.unwrap(), fee),
             RootRedemption | NestedRedemption => {
                 let (input, output) = (input.unwrap(), output.unwrap());
-                let (paid, rounded) = self.model.payout(&input, &output, total).unwrap();
+                let (_, rounded) = self.model.payout(&input, &output, total).unwrap();
                 self.rounded += u128::from(rounded);
-                (output, paid - out)
+                (output, fee)
             }
             _ => (self.model.regular, fee),
         };
