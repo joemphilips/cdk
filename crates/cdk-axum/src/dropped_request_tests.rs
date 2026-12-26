@@ -122,6 +122,7 @@ async fn swap_and_redemption_complete_without_their_client() {
             lo_bound: None,
             hi_bound: None,
             precision: None,
+            parent_collection_id: None,
         })
         .await
         .unwrap();
