@@ -26,7 +26,7 @@ static REST_OF_B: [&str; 7] = ["A", "C", "D", "E", "F", "G", "H"];
 
 type Coverage<'a> = [(Id, &'a [&'a str])];
 
-fn keyset_keys(mint: &Mint, keyset: Id) -> Keys {
+pub(super) fn keyset_keys(mint: &Mint, keyset: Id) -> Keys {
     mint.keyset_pubkeys(&keyset).unwrap().keysets.remove(0).keys
 }
 
@@ -106,7 +106,10 @@ fn unit_premint(keyset: Id, count: usize) -> PreMintSecrets {
 }
 
 /// One standard record. The input secrets decide whether it is locked or bare.
-fn settlement_record(mut inputs: Proofs, outputs: Vec<BlindedMessage>) -> CtfSettlementParticipant {
+pub(super) fn settlement_record(
+    mut inputs: Proofs,
+    outputs: Vec<BlindedMessage>,
+) -> CtfSettlementParticipant {
     inputs.sort_by_key(|proof| (proof.keyset_id.to_string(), proof.secret.to_string()));
     CtfSettlementParticipant {
         inputs,
@@ -115,7 +118,7 @@ fn settlement_record(mut inputs: Proofs, outputs: Vec<BlindedMessage>) -> CtfSet
     }
 }
 
-fn settlement_request(
+pub(super) fn settlement_request(
     condition_id: &str,
     mut participants: Vec<CtfSettlementParticipant>,
 ) -> CtfSettlementRequest {
@@ -269,7 +272,7 @@ async fn commit_and_check_with(
 }
 
 /// The request left no proof state, signature, completed swap, or replay record.
-async fn assert_request_absent(
+pub(super) async fn assert_request_absent(
     mint: &Mint,
     request: &CtfSettlementRequest,
     completed_before: usize,

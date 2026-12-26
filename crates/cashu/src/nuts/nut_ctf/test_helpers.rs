@@ -187,6 +187,27 @@ pub fn create_digit_decomposition_announcement(
     precision: i32,
     event_id: &str,
 ) -> (dlc_messages::oracle_msgs::OracleAnnouncement, String) {
+    create_digit_decomposition_announcement_with_maturity(
+        oracle, base, is_signed, nb_digits, unit, precision, event_id, 1_000_000,
+    )
+}
+
+/// Sign a digit decomposition announcement with the given event maturity.
+///
+/// # Panics
+///
+/// Panics on an invalid test nonce or TLV encoding failure.
+#[allow(clippy::too_many_arguments)]
+pub fn create_digit_decomposition_announcement_with_maturity(
+    oracle: &TestOracle,
+    base: u16,
+    is_signed: bool,
+    nb_digits: u16,
+    unit: &str,
+    precision: i32,
+    event_id: &str,
+    event_maturity_epoch: u32,
+) -> (dlc_messages::oracle_msgs::OracleAnnouncement, String) {
     use bitcoin::secp256k1::{Keypair, Secp256k1};
     use dlc_messages::oracle_msgs::{
         tagged_announcement_msg, DigitDecompositionEventDescriptor, OracleAnnouncement, OracleEvent,
@@ -211,7 +232,7 @@ pub fn create_digit_decomposition_announcement(
 
     let oracle_event = OracleEvent {
         oracle_nonces: nonces,
-        event_maturity_epoch: 1_000_000,
+        event_maturity_epoch,
         event_descriptor: EventDescriptor::DigitDecompositionEvent(
             DigitDecompositionEventDescriptor {
                 base,

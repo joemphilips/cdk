@@ -115,7 +115,7 @@ fn redemption(
     RedeemOutcomeRequest { inputs, outputs }
 }
 
-async fn submit(
+pub(super) async fn submit(
     mint: &Mint,
     condition_id: &str,
     evidence: &OracleWitness,
@@ -125,7 +125,7 @@ async fn submit(
 }
 
 /// The NUT error code of a refusal.
-fn code<T: std::fmt::Debug>(result: Result<T, Error>) -> u16 {
+pub(super) fn code<T: std::fmt::Debug>(result: Result<T, Error>) -> u16 {
     ErrorResponse::from(result.expect_err("the mint must refuse"))
         .code
         .to_code()
