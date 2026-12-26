@@ -499,7 +499,7 @@ mod tests {
                 break;
             }
             let part = encoder.next_part().expect("valid part");
-            if encoder.current_index() % 2 == 0 {
+            if encoder.current_index().is_multiple_of(2) {
                 decoder.receive(&part).expect("valid receive");
             }
         }
