@@ -438,6 +438,7 @@ impl MintBuilder {
         let mut settings = self.mint_info.nuts.nut_ctf.take().unwrap_or_default();
         settings.registration_fees = fees;
         self.mint_info.nuts.nut_ctf = Some(settings);
+        self.mint_info.nuts.nut_ctf_numeric = Some(Default::default());
         self
     }
 

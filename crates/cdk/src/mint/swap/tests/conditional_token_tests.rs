@@ -2887,12 +2887,19 @@ async fn test_register_condition_allows_explicit_free_registration() {
 }
 
 #[tokio::test]
-async fn test_builder_rejects_duplicate_registration_fee_units() {
+async fn test_builder_advertises_ctf_and_rejects_duplicate_registration_fee_units() {
     let db = Arc::new(
         cdk_sqlite::mint::memory::empty()
             .await
             .expect("test database should initialize"),
     );
+
+    let fee = registration_fee_setting(CurrencyUnit::Msat, 1, 1);
+    let nuts = MintBuilder::new(db.clone())
+        .with_ctf_registration_fees(vec![fee])
+        .current_mint_info()
+        .nuts;
+    assert!(nuts.nut_ctf.is_some() && nuts.nut_ctf_numeric.unwrap().supported);
 
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         MintBuilder::new(db).with_ctf_registration_fees(vec![

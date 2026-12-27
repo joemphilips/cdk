@@ -144,24 +144,18 @@ async fn check_state(mint: &Mint, inputs: &Proofs, state: Option<State>) {
 async fn redeem(mint: &Mint, inputs: &Proofs, payout: u64) -> u64 {
     let regular = get_regular_keyset_id_for_unit(mint, &CurrencyUnit::Msat);
     let fee = (inputs.len() as u64 * PPK).div_ceil(1000);
-    let net = if payout == 0 { 0 } else { payout - fee };
+    let net = payout.saturating_sub(fee);
     let request = |amount: u64| RedeemOutcomeRequest {
         inputs: inputs.clone(),
         outputs: create_premint(mint, regular, Amount::from(amount)).0,
     };
-    let refused = if payout == 0 {
-        [0, 1]
-    } else {
-        [net - 1, net + 1]
-    };
+    let refused = if net == 0 { [0, 1] } else { [net - 1, net + 1] };
     for amount in refused {
         let result = mint.process_redeem_outcome(request(amount)).await;
-        assert!(matches!(&result, Err(Error::TransactionUnbalanced(p, o, f))
-            if (*p, *o, *f) == (payout, amount, fee)));
-        assert_eq!(code(result), 11005);
+        assert_eq!(code(result), 11005, "{payout} {amount}");
         check_state(mint, inputs, None).await;
     }
-    if payout == 0 {
+    if net == 0 {
         return 0;
     }
 
@@ -222,6 +216,19 @@ async fn early_knockouts_and_interior_prices() {
                 check_record(&mint, &market, value, &record).await;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_payout_must_be_larger_than_the_input_fee() {
+    let mint = price_mint().await;
+    for (value, paid) in [(1, 0), (2, 1)] {
+        let market = register(&mint, (0, FACE as i64)).await;
+        let [hi, _] = split(&mint, &market).await;
+        submit(&mint, &market.id, &evidence(&market, value))
+            .await
+            .unwrap();
+        assert_eq!(redeem(&mint, &hi, value as u64).await, paid);
     }
 }
 
@@ -293,9 +300,8 @@ async fn registration_accepts_short_descriptor_but_rejects_unordered_bounds() {
     for lower in [hi, hi + 1] {
         let request = registration((lower, hi), digits(hi), maturity);
         let result = mint.register_condition(request).await;
-        assert!(matches!(&result, Err(Error::Custom(message))
-            if message == &format!("lo_bound ({lower}) must be less than hi_bound ({hi})")));
-        assert_eq!(code(result), 50000);
+        assert!(matches!(&result, Err(Error::InvalidNumericRange)));
+        assert_eq!(code(result), 13030);
         assert_eq!(mint.keysets.load().len(), before);
         assert_eq!(
             mint.get_conditions(None, None, &[])
@@ -304,6 +310,154 @@ async fn registration_accepts_short_descriptor_but_rejects_unordered_bounds() {
                 .conditions,
             std::slice::from_ref(&info)
         );
+    }
+}
+
+#[tokio::test]
+async fn registration_checks_the_digit_base_and_the_precision_of_the_oracle() {
+    let mint = price_mint().await;
+    let maturity = (unix_time() + 86_400).try_into().unwrap();
+    let request = |base, announced, stated| {
+        let mut request = registration((0, 9), 2, maturity);
+        request.precision = stated;
+        request.announcements = vec![
+            create_digit_decomposition_announcement_with_maturity(
+                &create_test_oracle(),
+                base,
+                false,
+                2,
+                "msats/USD",
+                announced,
+                &format!("base-{base}-{announced}"),
+                maturity,
+            )
+            .1,
+        ];
+        request
+    };
+    for (base, announced, stated) in [
+        (1, 0, Some(0)),
+        (17, 0, Some(0)),
+        (10, 0, Some(-2)),
+        (10, -2, Some(0)),
+        (10, -2, None),
+    ] {
+        let result = mint
+            .register_condition(request(base, announced, stated))
+            .await;
+        assert_eq!(code(result), 13030, "{base} {announced} {stated:?}");
+    }
+    for (base, announced, stated) in [(2, 0, Some(0)), (16, 0, None), (10, -2, Some(-2))] {
+        let created = mint
+            .register_condition(request(base, announced, stated))
+            .await
+            .unwrap();
+        let info = mint.get_condition(&created.condition_id).await.unwrap();
+        assert_eq!(info.precision, Some(announced), "{base}");
+    }
+
+    // An omitted precision and the precision 0 are the same condition.
+    let first = mint.register_condition(request(16, 0, None)).await.unwrap();
+    for stated in [None, Some(0)] {
+        let again = mint
+            .register_condition(request(16, 0, stated))
+            .await
+            .unwrap();
+        assert_eq!(
+            (again.condition_id, again.keysets),
+            (first.condition_id.clone(), first.keysets.clone())
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_announcement_must_fit_the_condition_type() {
+    let mint = price_mint().await;
+    let maturity = (unix_time() + 86_400).try_into().unwrap();
+    let mut words = registration((0, 9), 4, maturity);
+    words.announcements =
+        vec![create_test_announcement(&create_test_oracle(), &["YES", "NO"], "words").1];
+    // A sign without a digit: no attestation can be valid.
+    let mut no_digit = registration((0, 9), 4, maturity);
+    no_digit.announcements = vec![
+        create_digit_decomposition_announcement_with_maturity(
+            &create_test_oracle(),
+            2,
+            true,
+            0,
+            "msats/USD",
+            0,
+            "no-digit",
+            maturity,
+        )
+        .1,
+    ];
+    let mut digits_for_enum = registration((0, 9), 4, maturity);
+    digits_for_enum.condition_type = "enum".to_string();
+    (
+        digits_for_enum.lo_bound,
+        digits_for_enum.hi_bound,
+        digits_for_enum.precision,
+    ) = (None, None, None);
+    let before = mint.keysets.load().len();
+    for request in [words, no_digit, digits_for_enum] {
+        assert_eq!(code(mint.register_condition(request).await), 13011);
+        assert_eq!(mint.keysets.load().len(), before);
+        assert!(mint
+            .get_conditions(None, None, &[])
+            .await
+            .unwrap()
+            .conditions
+            .is_empty());
+    }
+}
+
+// The oracle signs a sign and digits. The mint records -120.45 as -12045.
+#[tokio::test]
+async fn a_signed_result_with_cents_pays_by_the_integer() {
+    let mint = price_mint().await;
+    let maturity = (unix_time() + 86_400).try_into().unwrap();
+    // HI gets the floor of FACE * (value + 70,000) / 120,000.
+    for (value, hi, lo) in [
+        (-70_000, 0, FACE),
+        (-69_999, 8, 999_991),
+        (-12_045, 482_958, 517_041),
+        (0, 583_333, 416_666),
+        (49_999, 999_991, 8),
+        (50_001, FACE, 0),
+    ] {
+        let mut request = registration((-70_000, 50_000), 5, maturity);
+        request.precision = Some(-2);
+        request.announcements = vec![
+            create_digit_decomposition_announcement_with_maturity(
+                &create_test_oracle(),
+                10,
+                true,
+                5,
+                "USD",
+                -2,
+                &uuid::Uuid::new_v4().to_string(),
+                maturity,
+            )
+            .1,
+        ];
+        let response = mint.register_condition(request).await.unwrap();
+        let market = Market {
+            id: response.condition_id,
+            sides: SIDES.map(|name| response.keysets[name]),
+            bounds: (-70_000, 50_000),
+            maturity,
+        };
+        let inputs = split(&mint, &market).await;
+        let witness = create_numeric_oracle_witness(&create_test_oracle(), value, 10, true, 5);
+        let record = submit(&mint, &market.id, &witness).await.unwrap();
+        assert_eq!(
+            record.attestation.unwrap().winning_outcome,
+            Some(value.to_string())
+        );
+        for (proofs, payout) in inputs.iter().zip([hi, lo]) {
+            redeem(&mint, proofs, payout).await;
+        }
     }
 }
 

@@ -161,15 +161,17 @@ pub fn extract_digit_decomposition(
     announcement: &OracleAnnouncement,
 ) -> Result<DigitDecompositionInfo, Error> {
     match &announcement.oracle_event.event_descriptor {
-        EventDescriptor::DigitDecompositionEvent(dd) => Ok(DigitDecompositionInfo {
-            base: dd.base as u64,
-            is_signed: dd.is_signed,
-            nb_digits: dd.nb_digits as usize,
-            unit: dd.unit.clone(),
-            precision: dd.precision,
-        }),
-        EventDescriptor::EnumEvent(_) => Err(Error::Dlc(
-            "Expected digit decomposition event but got enum event".into(),
+        EventDescriptor::DigitDecompositionEvent(dd) if dd.nb_digits > 0 => {
+            Ok(DigitDecompositionInfo {
+                base: dd.base as u64,
+                is_signed: dd.is_signed,
+                nb_digits: dd.nb_digits as usize,
+                unit: dd.unit.clone(),
+                precision: dd.precision,
+            })
+        }
+        _ => Err(announcement_set_error(
+            "the announcement has no digit decomposition event",
         )),
     }
 }

@@ -1275,7 +1275,7 @@ mod tests {
         let settings = NutCtfSettings::default();
         assert!(settings.supported);
         assert_eq!(settings.dlc_version, Some("0".to_string()));
-        assert!(settings.vesting_period.is_some());
+        assert_eq!(settings.vesting_period, Some(2592000));
         assert_eq!(settings.default_keyset_creation, "none");
         assert!(settings.registration_fees.is_empty());
     }

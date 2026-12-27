@@ -35,6 +35,10 @@ const VALID_CONDITION_STATUSES: &[&str] = &["pending", "attested", "expired", "v
 pub(super) const STATUS_PENDING: &str = "pending";
 pub(super) const STATUS_ATTESTED: &str = "attested";
 
+/// Bases of a digit decomposition announcement. An attestation costs up to one
+/// signature check for each possible value of each digit.
+const DIGIT_BASES: std::ops::RangeInclusive<u64> = 2..=16;
+
 const CONDITION_TYPE_ENUM: &str = "enum";
 const CONDITION_TYPE_NUMERIC: &str = "numeric";
 const KEYSET_POLICY_NONE: &str = "none";
@@ -79,6 +83,12 @@ impl Mint {
             )));
         }
         Ok(())
+    }
+
+    /// The precision of the requested condition: 0 when a numeric request omits it.
+    fn precision(request: &RegisterConditionRequest) -> Option<i32> {
+        let default = (request.condition_type == CONDITION_TYPE_NUMERIC).then_some(0);
+        request.precision.or(default)
     }
 
     /// Validate and parse the announcements of a request and compute its
@@ -135,15 +145,14 @@ impl Mint {
                 .hi_bound
                 .ok_or_else(|| Error::Custom("hi_bound required for numeric conditions".into()))?;
             if lo_bound >= hi_bound {
-                return Err(Error::Custom(format!(
-                    "lo_bound ({}) must be less than hi_bound ({})",
-                    lo_bound, hi_bound
-                )));
+                return Err(Error::InvalidNumericRange);
             }
-            let precision = request.precision.unwrap_or(0);
-
-            // Verify it's actually a digit decomposition announcement
-            dlc::extract_digit_decomposition(&announcements[0])?;
+            let precision = Self::precision(request).unwrap_or(0);
+            // All announcements have the same descriptor.
+            let digits = dlc::extract_digit_decomposition(&announcements[0])?;
+            if !DIGIT_BASES.contains(&digits.base) || digits.precision != precision {
+                return Err(Error::InvalidNumericRange);
+            }
 
             // Numeric conditions always have 2 outcome collections: HI, LO
             let outcomes = vec!["HI".to_string(), "LO".to_string()];
@@ -158,6 +167,9 @@ impl Mint {
             (outcomes, 2u8, cid)
         } else {
             // NUT-CTF: enum condition
+            if dlc::extract_digit_decomposition(&announcements[0]).is_ok() {
+                return Err(Error::OracleAnnouncementVerificationFailed);
+            }
             let outcomes = dlc::extract_outcomes(&announcements[0])?;
             if outcomes.len() > self.max_outcomes_per_condition {
                 return Err(Error::Custom(format!(
@@ -217,7 +229,7 @@ impl Mint {
             && existing_announcements == request_announcements
             && existing.lo_bound == request.lo_bound
             && existing.hi_bound == request.hi_bound
-            && existing.precision == request.precision
+            && existing.precision == Self::precision(request)
             && existing.collateral == *collateral_unit)
     }
 
@@ -358,7 +370,7 @@ impl Mint {
             condition_type: request.condition_type.clone(),
             lo_bound: request.lo_bound,
             hi_bound: request.hi_bound,
-            precision: request.precision,
+            precision: Self::precision(&request),
         };
 
         let prepared_keysets = self

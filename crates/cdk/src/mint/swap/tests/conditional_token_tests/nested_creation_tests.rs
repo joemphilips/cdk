@@ -299,8 +299,6 @@ async fn nested_creation_rejects_invalid_requests_without_charging() {
 
     let mut msat_e = e_request.clone();
     msat_e.collateral = Some("msat".to_string());
-    let mut no_precision = c_request.clone();
-    no_precision.precision = None;
     let party_a = collection_id(&mint, &e_roots["PARTY_A"]).await;
     let party_a_hi = collection_id(&mint, &e_hi.keysets["PARTY_A"]).await;
     let unregistered = enum_request(&["PARTY_A", "PARTY_B"], "nested-unregistered");
@@ -311,10 +309,6 @@ async fn nested_creation_rejects_invalid_requests_without_charging() {
         ),
         (
             nested(&msat_e, &hi, None),
-            ErrorCode::ConditionAlreadyExists,
-        ),
-        (
-            nested(&no_precision, &party_a, None),
             ErrorCode::ConditionAlreadyExists,
         ),
         // An unknown parent, a parent of the same condition, a parent of
