@@ -5345,8 +5345,8 @@ backend = "fakewallet"
             settings.mint_info.ctf_registration_fees,
             Some(vec![config::CtfRegistrationFeeConfig {
                 unit: "msat".to_string(),
-                base: 1_000,
-                per_keyset: 1_000,
+                base: 0,
+                per_keyset: 50_000,
             }])
         );
     }

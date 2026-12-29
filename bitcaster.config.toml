@@ -36,8 +36,8 @@ ctf_default_keyset_creation = "one-vs-rest"
 
 [[mint_info.ctf_registration_fees]]
 unit = "msat"
-registration_fee_base = 1000
-registration_fee_per_keyset = 1000
+registration_fee_base = 0
+registration_fee_per_keyset = 50000
 
 [mint_management_rpc]
 enabled = false
