@@ -654,6 +654,28 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_announcement_without_digits_is_refused() {
+        let oracle = create_test_oracle();
+        // A signed descriptor still has the nonce of the sign.
+        for (digits, accepted) in [(0, false), (1, true)] {
+            let (announcement, _) = create_digit_decomposition_announcement(
+                &oracle,
+                2,
+                true,
+                digits,
+                "sat",
+                0,
+                "no-digits",
+            );
+            assert_eq!(
+                extract_digit_decomposition(&announcement).is_ok(),
+                accepted,
+                "{digits}"
+            );
+        }
+    }
+
+    #[test]
     fn test_verify_digit_attestation_unsigned() {
         use crate::nuts::nut_ctf::test_helpers::{
             create_digit_decomposition_announcement, sign_digit_attestation,
