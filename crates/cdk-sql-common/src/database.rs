@@ -63,21 +63,26 @@ where
     DB: DatabaseConnector,
     W: Debug + Deref<Target = DB> + DerefMut<Target = DB> + Send + Sync + 'static,
 {
+    // The connection stays in `inner` until the statement is complete. When the
+    // caller goes away before that, `drop` rolls the transaction back.
+    fn connection(&mut self) -> Result<&mut DB, Error> {
+        self.inner
+            .as_deref_mut()
+            .ok_or(Error::Internal("Missing connection".to_owned()))
+    }
+
     /// Creates a new transaction
-    pub async fn new(mut inner: W) -> Result<Self, Error> {
-        DB::Transaction::begin(inner.deref_mut()).await?;
-        Ok(Self { inner: Some(inner) })
+    pub async fn new(inner: W) -> Result<Self, Error> {
+        let mut transaction = Self { inner: Some(inner) };
+        DB::Transaction::begin(transaction.connection()?).await?;
+        Ok(transaction)
     }
 
     /// Commits the transaction consuming it and releasing the connection back to the pool (or
     /// disconnecting)
     pub async fn commit(mut self) -> Result<(), Error> {
-        let mut conn = self
-            .inner
-            .take()
-            .ok_or(Error::Internal("Missing connection".to_owned()))?;
-
-        DB::Transaction::commit(&mut conn).await?;
+        DB::Transaction::commit(self.connection()?).await?;
+        self.inner.take();
 
         Ok(())
     }
@@ -85,12 +90,8 @@ where
     /// Rollback the transaction consuming it and releasing the connection back to the pool (or
     /// disconnecting)
     pub async fn rollback(mut self) -> Result<(), Error> {
-        let mut conn = self
-            .inner
-            .take()
-            .ok_or(Error::Internal("Missing connection".to_owned()))?;
-
-        DB::Transaction::rollback(&mut conn).await?;
+        DB::Transaction::rollback(self.connection()?).await?;
+        self.inner.take();
 
         Ok(())
     }

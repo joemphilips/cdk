@@ -5,15 +5,17 @@
 
 use std::sync::Arc;
 
-use cdk_common::nuts::{Proofs, ProofsMethods};
+use cdk_common::nuts::{Proofs, ProofsMethods, RestoreRequest, SwapRequest};
 use cdk_common::{Amount, State};
 
 use super::SwapSaga;
 use crate::mint::swap::Mint;
 use crate::mint::Verification;
 use crate::test_helpers::mint::{
-    clear_fail_for, create_test_blinded_messages, create_test_mint, set_fail_for,
+    clear_fail_for, create_test_blinded_messages, create_test_mint, create_test_mint_with,
+    set_fail_for,
 };
+use crate::Error;
 
 /// Helper to create a verification result for testing
 fn create_verification(amount: Amount) -> Verification {
@@ -2575,7 +2577,7 @@ async fn test_recovery_idempotence() {
 // ==================== PHASE 3: EDGE CASE TESTS ====================
 // These tests verify edge cases and error handling scenarios.
 
-/// Tests cleanup of orphaned saga (saga deletion fails after swap succeeds).
+/// Tests cleanup of an orphaned saga (the saga stays after its swap succeeded).
 ///
 /// # What This Tests
 /// - Swap completes successfully (proofs marked SPENT)
@@ -2584,14 +2586,13 @@ async fn test_recovery_idempotence() {
 /// - Recovery deletes orphaned saga
 ///
 /// # Why This Matters
-/// According to the implementation, saga deletion is best-effort. If it fails,
-/// the swap should still succeed. The orphaned saga will be cleaned up
-/// on next recovery.
+/// Earlier versions could complete a swap without the deletion of its saga.
+/// The orphaned saga is cleaned up on the next recovery.
 ///
 /// # Success Criteria
 /// - Swap succeeds
 /// - Proofs are SPENT after swap
-/// - Saga is manually reinserted to simulate failed best-effort deletion
+/// - Saga is manually reinserted to simulate the earlier versions
 /// - Recovery cleans up orphaned saga
 #[tokio::test]
 async fn test_orphaned_saga_cleanup() {
@@ -2950,74 +2951,41 @@ async fn test_recovery_with_missing_blinded_messages() {
     );
 }
 
-/// Tests that saga deletion failure is handled gracefully during finalize.
+/// Tests that a swap fails when the database refuses the deletion of its saga.
 ///
 /// # What This Tests
-/// - Swap completes successfully through finalize
-/// - Even if saga deletion fails internally, swap succeeds
-/// - Best-effort saga deletion doesn't fail the swap
-///
-/// # Note
-/// This test verifies the design decision that saga deletion is best-effort.
-/// Currently we cannot easily inject deletion failures, so this test documents
-/// the expected behavior and verifies normal deletion.
+/// - The deletion is a part of the transaction that saves the signatures. With
+///   PostgreSQL, nothing of this transaction is saved after a failed statement.
 ///
 /// # Success Criteria
-/// - Swap completes successfully
-/// - Saga is deleted (in normal case)
-/// - If deletion fails (not testable yet), swap still succeeds
+/// - The client gets an error and no signature, and its inputs are free again
+/// - The same request succeeds when the database works again
 #[tokio::test]
-async fn test_saga_deletion_failure_handling() {
-    let mint = create_test_mint().await.unwrap();
-    let db = mint.localstore();
-
+async fn test_saga_deletion_failure_fails_the_swap() {
+    let path = std::env::temp_dir().join(format!("cdk-swap-saga-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = cdk_sqlite::MintSqliteDatabase::new(&path).await.unwrap();
+    let mint = create_test_mint_with(Arc::new(db)).await.unwrap();
     let amount = Amount::from(100);
-    let (input_proofs, verification) = create_swap_inputs(&mint, amount).await;
-    let (output_blinded_messages, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let (inputs, _) = create_swap_inputs(&mint, amount).await;
+    let (outputs, _) = create_test_blinded_messages(&mint, amount).await.unwrap();
+    let request = SwapRequest::new(inputs.clone(), outputs.clone());
 
-    let pubsub = mint.pubsub_manager();
-    let saga = SwapSaga::new(&mint, db.clone(), pubsub);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON saga_state
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let refused = mint.process_swap_request(request.clone()).await;
+    assert!(matches!(refused, Err(Error::Database(_))), "{refused:?}");
+    let ys = inputs.ys().unwrap();
+    let states = mint.localstore().get_proofs_states(&ys).await.unwrap();
+    assert!(states.iter().all(Option::is_none), "{states:?}");
+    let restored = mint.restore(RestoreRequest { outputs }).await.unwrap();
+    assert!(restored.signatures.is_empty());
 
-    let saga = saga
-        .setup_swap(&input_proofs, &output_blinded_messages, None, verification)
-        .await
-        .expect("Setup should succeed");
-
-    let operation_id = *saga.state_data.operation.id();
-    let ys = input_proofs.ys().unwrap();
-
-    let saga = saga.sign_outputs().await.expect("Signing should succeed");
-
-    // In normal operation, deletion succeeds
-    let response = saga.finalize().await.expect("Finalize should succeed");
-
-    // Verify swap succeeded
-    assert_eq!(
-        response.signatures.len(),
-        output_blinded_messages.len(),
-        "Should have signatures for all outputs"
-    );
-
-    let states = db.get_proofs_states(&ys).await.unwrap();
-    assert!(
-        states.iter().all(|s| s == &Some(State::Spent)),
-        "Proofs should be SPENT"
-    );
-
-    // Verify saga is deleted
-    let saga = {
-        let mut tx = db.begin_transaction().await.unwrap();
-        let result = tx.get_saga(&operation_id).await.unwrap();
-        tx.commit().await.unwrap();
-        result
-    };
-    assert!(saga.is_none(), "Saga should be deleted");
-
-    // TODO: Add test failure injection for delete_saga to verify that:
-    // 1. Swap still succeeds even if deletion fails
-    // 2. Orphaned saga remains
-    // 3. Recovery can clean it up later
-    //
-    // This would require adding a TEST_FAIL_DELETE_SAGA env var check in the
-    // database implementation's delete_saga method.
+    connection.execute_batch("DROP TRIGGER refuse").unwrap();
+    mint.process_swap_request(request).await.unwrap();
+    std::fs::remove_file(path).unwrap();
 }

@@ -209,11 +209,15 @@ pub async fn pg_pluck(conn: &Client, statement: Statement) -> Result<Option<Colu
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::task::Poll;
     use std::time::Duration;
 
-    use cdk_sql_common::database::DatabaseExecutor;
+    use cdk_common::database::Error;
+    use cdk_sql_common::database::{ConnectionWithTransaction, DatabaseExecutor};
     use cdk_sql_common::pool::Pool;
     use cdk_sql_common::stmt::query;
 
@@ -314,6 +318,77 @@ mod tests {
         assert!(log.contains(chain), "{log}");
         let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
         conn.batch(query(&drop_schema).unwrap()).await.unwrap();
+    }
+
+    // The next user of the connection must not be inside the transaction of a caller that went away.
+    #[tokio::test]
+    async fn dropped_transaction_does_not_stay_open_in_the_pool() {
+        let schema = format!("db_dropped_{}", uuid::Uuid::new_v4().simple());
+        let url = format!("{} schema={schema}", database_url());
+        // With one connection, the next user always gets the connection of the transaction.
+        let config = PgConfig::new(&url, None, Some(1), None);
+        let pool = Pool::<PgConnectionPool>::new(config);
+        let create = "CREATE TABLE written (id TEXT PRIMARY KEY)";
+        let conn = pool.get().await.unwrap();
+        conn.batch(query(create).unwrap()).await.unwrap();
+        drop(conn);
+
+        for step in ["begin", "commit", "rollback"] {
+            for waits in 0.. {
+                let conn = pool.get().await.unwrap();
+                let mut statement: Pin<Box<dyn Future<Output = Result<(), Error>>>> =
+                    if step == "begin" {
+                        Box::pin(async { ConnectionWithTransaction::new(conn).await.map(drop) })
+                    } else {
+                        let tx = ConnectionWithTransaction::new(conn).await.unwrap();
+                        write(&tx, &format!("{step} {waits}")).await.unwrap();
+                        if step == "commit" {
+                            Box::pin(tx.commit())
+                        } else {
+                            Box::pin(tx.rollback())
+                        }
+                    };
+                let mut left = waits;
+                let end = std::future::poll_fn(|cx| match statement.as_mut().poll(cx) {
+                    Poll::Ready(end) => Poll::Ready(Some(end)),
+                    Poll::Pending if left == 0 => Poll::Ready(None),
+                    Poll::Pending => {
+                        left -= 1;
+                        Poll::Pending
+                    }
+                })
+                .await;
+                drop(statement);
+
+                let conn = pool.get().await.unwrap();
+                let before = rows(&*conn).await;
+                write(&*conn, &format!("next {step} {waits}"))
+                    .await
+                    .unwrap();
+                conn.batch(query("ROLLBACK").unwrap()).await.unwrap();
+                let after = rows(&*conn).await;
+                assert_eq!(after, before + 1, "{step}, drop at wait {waits}");
+                if let Some(end) = end {
+                    end.unwrap();
+                    assert!(waits > 0, "{step}: no statement was dropped");
+                    break;
+                }
+            }
+        }
+
+        let conn = pool.get().await.unwrap();
+        let drop_schema = format!("DROP SCHEMA \"{schema}\" CASCADE");
+        conn.batch(query(&drop_schema).unwrap()).await.unwrap();
+
+        async fn write(db: &impl DatabaseExecutor, id: &str) -> Result<usize, Error> {
+            let insert = query("INSERT INTO written (id) VALUES (:id)")?.bind("id", id.to_owned());
+            db.execute(insert).await
+        }
+
+        async fn rows(db: &impl DatabaseExecutor) -> usize {
+            let all = query("SELECT id FROM written").unwrap();
+            db.fetch_all(all).await.unwrap().len()
+        }
     }
 
     // The test does not use the test database, because its server can accept any password.
