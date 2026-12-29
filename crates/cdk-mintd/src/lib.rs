@@ -1376,6 +1376,11 @@ fn configure_basic_info(
         }
     }
 
+    // Without a CTF setting the mint info stays without NUT-CTF.
+    #[cfg(feature = "conditional-tokens")]
+    if let Some(period) = settings.mint_info.ctf_vesting_period {
+        builder = builder.with_ctf_vesting_period(period);
+    }
     #[cfg(feature = "conditional-tokens")]
     if let Some(policy) = &settings.mint_info.ctf_default_keyset_creation {
         if !policy.is_empty() {
@@ -2306,6 +2311,14 @@ async fn reconcile_canonical_configuration(
     );
     let mut stored_mint_info = mint.mint_info().await?;
     stored_mint_info.version = Some(mint_version);
+    // Vesting is configured by the operator even when RPC manages the other fields.
+    #[cfg(feature = "conditional-tokens")]
+    if let (Some(configured), Some(stored)) = (
+        configured_mint_info.nuts.nut_ctf,
+        stored_mint_info.nuts.nut_ctf.as_mut(),
+    ) {
+        stored.vesting_period = configured.vesting_period;
+    }
     mint.set_mint_info(stored_mint_info).await?;
     tracing::info!("Preserving RPC-managed mint info from the database.");
     Ok(())
@@ -4186,6 +4199,60 @@ engine = "sqlite"
         );
 
         let _ = fs::remove_file(&seed_file);
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "conditional-tokens"))]
+    #[tokio::test]
+    async fn ctf_vesting_period_on_info_across_restarts() {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+        let unset =
+            configure_basic_info(&config::Settings::default(), MintBuilder::new(db.clone()));
+        assert!(unset.unwrap().current_mint_info().nuts.nut_ctf.is_none());
+        let mut only = config::Settings::default();
+        only.mint_info.ctf_vesting_period = Some(5);
+        let only = configure_basic_info(&only, MintBuilder::new(db.clone())).unwrap();
+        let ctf = only.current_mint_info().nuts.nut_ctf.unwrap();
+        assert_eq!(ctf.vesting_period, Some(5));
+        for (period, preserve, expected) in [
+            (None, false, 2_592_000),
+            (Some(123), false, 123),
+            (Some(77), true, 77),
+            (None, true, 77),
+            (Some(0), true, 0),
+            (None, false, 2_592_000),
+        ] {
+            let mut settings = config::Settings::default();
+            settings.mint_info.ctf_vesting_period = period;
+            let policy = if preserve { "all" } else { "none" };
+            settings.mint_info.ctf_default_keyset_creation = Some(policy.to_owned());
+            let mut builder = MintBuilder::new(db.clone());
+            if preserve {
+                builder.init_from_db_if_present().await.unwrap();
+            }
+            builder
+                .configure_unit(CurrencyUnit::Sat, Default::default())
+                .unwrap();
+            let builder = configure_basic_info(&settings, builder).unwrap();
+            let info = builder.current_mint_info();
+            let mint = builder.build_with_seed(db.clone(), &[7; 32]).await.unwrap();
+            reconcile_canonical_configuration(&mint, info, QuoteTTL::default(), preserve)
+                .await
+                .unwrap();
+            let router = cdk_axum::create_mint_router(Arc::new(mint), vec![])
+                .await
+                .unwrap();
+            let request = Request::get("/v1/info").body(Body::empty()).unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["nuts"]["CTF"]["vesting_period"], expected);
+            assert_eq!(json["nuts"]["CTF"]["default_keyset_creation"], "none");
+        }
     }
 
     /// `mint_info.ctf_max_depth` reaches the mint info only above the default

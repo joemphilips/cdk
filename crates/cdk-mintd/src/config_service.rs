@@ -3340,6 +3340,7 @@ max_pool_entries = 128
         ConfigurationService::validate_document(&valid).unwrap();
         for (field, expected) in [
             ("ctf_default_keyset_creation = \"bad-policy\"", "Unsupported mint_info.ctf_default_keyset_creation"),
+            ("ctf_vesting_period = -1", "ctf_vesting_period"),
             ("ctf_registration_fees = [{unit=\"sat\", registration_fee_base=1, registration_fee_per_keyset=1}, {unit=\"sat\", registration_fee_base=2, registration_fee_per_keyset=2}]", "Duplicate CTF registration fee unit"),
         ] {
             let invalid = valid.replace("[mint_info]", &format!("[mint_info]\n{field}"));

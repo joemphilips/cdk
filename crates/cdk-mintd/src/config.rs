@@ -1297,6 +1297,10 @@ pub struct MintInfo {
     /// NUT-CTF default keyset creation policy: none, one-vs-rest, or all.
     #[cfg(feature = "conditional-tokens")]
     pub ctf_default_keyset_creation: Option<String>,
+    /// NUT-CTF redemption period after event maturity in seconds (0 means no end date).
+    #[cfg(feature = "conditional-tokens")]
+    #[serde(deserialize_with = "deserialize_ctf_vesting_period")]
+    pub ctf_vesting_period: Option<u64>,
     /// NUT-CTF per-unit registration fee policy.
     #[cfg(feature = "conditional-tokens")]
     pub ctf_registration_fees: Option<Vec<CtfRegistrationFeeConfig>>,
@@ -1307,6 +1311,17 @@ pub struct MintInfo {
     /// (no nested collections).
     #[cfg(feature = "conditional-tokens")]
     pub ctf_max_depth: Option<u8>,
+}
+
+// The config crate otherwise coerces booleans, floats and strings to integers.
+#[cfg(feature = "conditional-tokens")]
+fn deserialize_ctf_vesting_period<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Option::<u64>::deserialize(value)
+        .map_err(|_| serde::de::Error::custom("ctf_vesting_period must be an unsigned integer"))
 }
 
 #[cfg(feature = "conditional-tokens")]
@@ -2006,6 +2021,22 @@ max_pool_entries = 128
             .expect("settlement config");
         assert_eq!(settlement.max_participants, 32);
         assert_eq!(settlement.max_pool_entries, 128);
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[test]
+    fn ctf_vesting_period_requires_unsigned_seconds() {
+        let parse = |value: &str| {
+            Settings::try_from_toml(&format!("[mint_info]\nctf_vesting_period = {value}"))
+                .map(|settings| settings.mint_info.ctf_vesting_period)
+        };
+        let defaults = Settings::try_from_toml("").unwrap();
+        assert_eq!(defaults.mint_info.ctf_vesting_period, None);
+        assert_eq!(parse("0").unwrap(), Some(0));
+        assert_eq!(parse("4294967296").unwrap(), Some(4_294_967_296));
+        for invalid in ["-1", "1.5", "true", "\"0\""] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[cfg(feature = "conditional-tokens")]

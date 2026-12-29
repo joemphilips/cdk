@@ -420,6 +420,15 @@ impl MintBuilder {
         self
     }
 
+    /// Advertise the redemption period in seconds after event maturity.
+    /// Zero means no end date.
+    #[cfg(feature = "conditional-tokens")]
+    pub fn with_ctf_vesting_period(mut self, seconds: u64) -> Self {
+        let settings = self.mint_info.nuts.nut_ctf.get_or_insert_default();
+        settings.vesting_period = Some(seconds);
+        self
+    }
+
     /// Set the conditional-token registration fee policies advertised in mint info.
     ///
     /// # Panics
@@ -1305,6 +1314,18 @@ mod tests {
         assert_eq!(limits.max_request_bytes, 1_048_576);
         assert_eq!(limits.max_pool_entries, 128);
         assert_eq!(advertised.max_expiry_seconds(), 86_400);
+    }
+
+    #[cfg(feature = "conditional-tokens")]
+    #[tokio::test]
+    async fn ctf_vesting_period_preserves_other_settings() {
+        let db = Arc::new(memory::empty().await.expect("mint db"));
+        let builder = MintBuilder::new(db)
+            .with_ctf_default_keyset_creation("all".to_owned())
+            .with_ctf_vesting_period(u64::MAX);
+        let ctf = builder.current_mint_info().nuts.nut_ctf.unwrap();
+        assert_eq!(ctf.vesting_period, Some(u64::MAX));
+        assert_eq!(ctf.default_keyset_creation, "all");
     }
 
     #[cfg(feature = "conditional-tokens")]

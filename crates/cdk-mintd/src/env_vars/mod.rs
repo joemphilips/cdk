@@ -110,6 +110,10 @@ impl Settings {
 
         self.mint_info = self.mint_info.clone().from_env();
         #[cfg(feature = "conditional-tokens")]
+        if let Some(period) = ctf_vesting_period_from_env()? {
+            self.mint_info.ctf_vesting_period = Some(period);
+        }
+        #[cfg(feature = "conditional-tokens")]
         if let Some(settlement) = ctf_settlement_from_env()? {
             self.mint_info.ctf_settlement = Some(settlement);
         }

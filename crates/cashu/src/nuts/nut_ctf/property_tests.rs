@@ -1149,6 +1149,20 @@ fn conditional_keyset_info_with_components_and_condition_id_keeps_both() {
     assert_eq!(serde_json::to_value(&info).unwrap(), body);
 }
 
+#[test]
+fn vesting_period_round_trips_unsigned_seconds() {
+    check(101, 1000, edge_u64, |&seconds| {
+        let settings = NutCtfSettings {
+            vesting_period: Some(seconds),
+            ..Default::default()
+        };
+        let served = serde_json::to_value(&settings).unwrap();
+        assert_eq!(served["vesting_period"], seconds);
+        let decoded: NutCtfSettings = serde_json::from_value(served).unwrap();
+        assert_eq!(decoded, settings);
+    });
+}
+
 // --- max_depth of the split-merge settings ---
 
 #[test]

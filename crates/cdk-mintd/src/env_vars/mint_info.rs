@@ -22,6 +22,8 @@ pub const ENV_MINT_TOS_URL: &str = "CDK_MINTD_MINT_TOS_URL";
 #[cfg(feature = "conditional-tokens")]
 pub const ENV_MINT_CTF_DEFAULT_KEYSET_CREATION: &str = "CDK_MINTD_CTF_DEFAULT_KEYSET_CREATION";
 #[cfg(feature = "conditional-tokens")]
+pub const ENV_MINT_CTF_VESTING_PERIOD: &str = "CDK_MINTD_CTF_VESTING_PERIOD";
+#[cfg(feature = "conditional-tokens")]
 pub const ENV_MINT_CTF_REGISTRATION_FEE_MSAT_BASE: &str =
     "CDK_MINTD_CTF_REGISTRATION_FEE_MSAT_BASE";
 #[cfg(feature = "conditional-tokens")]
@@ -75,6 +77,14 @@ fn registration_fee_from_env(
         ),
         (None, None) => None,
     }
+}
+
+#[cfg(feature = "conditional-tokens")]
+pub(crate) fn ctf_vesting_period_from_env() -> Result<Option<u64>> {
+    read_optional_env(ENV_MINT_CTF_VESTING_PERIOD)?
+        .map(|value| value.parse())
+        .transpose()
+        .with_context(|| format!("{ENV_MINT_CTF_VESTING_PERIOD} must be an unsigned integer"))
 }
 
 #[cfg(feature = "conditional-tokens")]
@@ -336,6 +346,26 @@ mod tests {
         clear_registration_fee_env();
         assert!(fee.is_none());
         assert!(mint_info.ctf_registration_fees.is_none());
+    }
+
+    #[cfg(feature = "fakewallet")]
+    #[test]
+    fn ctf_vesting_period_env_overrides_toml() {
+        let _guard = crate::test_utils::env_lock();
+        let name = "CDK_MINTD_CTF_VESTING_PERIOD";
+        let toml = "payment_backend.backend = 'fakewallet'\nmint_info.ctf_vesting_period = 42";
+        let settings = crate::config::Settings::try_from_toml(toml).unwrap();
+        let load = |value: &str| {
+            env::set_var(name, value);
+            let result = settings.clone().from_env();
+            env::remove_var(name);
+            result.map(|s| s.mint_info.ctf_vesting_period)
+        };
+        assert_eq!(load("0").unwrap(), Some(0));
+        assert_eq!(load("10368000").unwrap(), Some(10_368_000));
+        assert!(load("-1").unwrap_err().to_string().contains(name));
+        let info = settings.clone().from_env().unwrap().mint_info;
+        assert_eq!(info.ctf_vesting_period, Some(42));
     }
 
     #[test]

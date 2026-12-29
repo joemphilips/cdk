@@ -86,6 +86,9 @@ tti = 60
 # tos_url = "https://example.com/terms-of-service"
 # NUT-CTF default keyset creation policy: "none", "one-vs-rest", or "all"
 # ctf_default_keyset_creation = "one-vs-rest"
+# NUT-CTF redemption period in seconds after event_maturity_epoch (30 days by default).
+# Set to 0 for no end date. During config migration, CDK_MINTD_CTF_VESTING_PERIOD overrides this.
+# ctf_vesting_period = 2592000
 # NUT-CTF-split-merge largest nested collection depth. 1 (the default) means no
 # nested collections; it is advertised only when greater than 1.
 # ctf_max_depth = 2
